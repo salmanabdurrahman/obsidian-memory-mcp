@@ -1,0 +1,314 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { execFile } from "node:child_process";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { parseCliArgs } from "../src/index.js";
+import { createMemoryServer } from "../src/server.js";
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const DIST_ENTRY = join(REPO_ROOT, "dist", "index.js");
+
+describe("mcp server & stdio entrypoint", () => {
+  const tempDirs: string[] = [];
+
+  beforeAll(async () => {
+    await execFileAsync("npm", ["run", "build"], { cwd: REPO_ROOT });
+  });
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  async function makeTempDir(prefix: string): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  async function makeGitWorkspace(name: string): Promise<string> {
+    const parent = await makeTempDir("mcp-repo-");
+    const repoDir = join(parent, name);
+    await mkdir(repoDir, { recursive: true });
+    await execFileAsync("git", ["init"], { cwd: repoDir });
+    await execFileAsync("git", ["config", "user.email", "test@example.com"], {
+      cwd: repoDir,
+    });
+    await execFileAsync("git", ["config", "user.name", "Test"], {
+      cwd: repoDir,
+    });
+    await writeFile(join(repoDir, "README.md"), "# test\n", "utf8");
+    await execFileAsync("git", ["add", "README.md"], { cwd: repoDir });
+    await execFileAsync("git", ["commit", "-m", "init"], { cwd: repoDir });
+    return repoDir;
+  }
+
+  it("parses CLI flags cleanly", () => {
+    expect(parseCliArgs([])).toEqual({ help: false, version: false });
+    expect(parseCliArgs(["-h"])).toEqual({ help: true, version: false });
+    expect(parseCliArgs(["--help"])).toEqual({ help: true, version: false });
+    expect(parseCliArgs(["-v"])).toEqual({ help: false, version: true });
+    expect(parseCliArgs(["--version"])).toEqual({ help: false, version: true });
+    expect(parseCliArgs(["--vault", "/tmp/v"])).toEqual({
+      help: false,
+      version: false,
+      vaultPath: "/tmp/v",
+    });
+    expect(parseCliArgs(["--vault=/tmp/v2"])).toEqual({
+      help: false,
+      version: false,
+      vaultPath: "/tmp/v2",
+    });
+    expect(() => parseCliArgs(["--vault"])).toThrow();
+    expect(() => parseCliArgs(["--vault", "   "])).toThrow();
+    expect(() => parseCliArgs(["--vault", "--other"])).toThrow();
+    expect(() => parseCliArgs(["--vault="])).toThrow();
+    expect(() => parseCliArgs(["--unknown"])).toThrow();
+  });
+
+  it("exposes tools, annotations, instructions, and validates all recall/observe/projects modes over InMemoryTransport", async () => {
+    const vault = await makeTempDir("mcp-mem-vault-");
+    const repoDir = await makeGitWorkspace("orders-api");
+    const { server, indexManager } = createMemoryServer({ vaultPath: vault });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    try {
+      expect(client.getInstructions()).toContain("obsidian_recall");
+      expect(client.getInstructions()).toContain("cwd");
+
+      const listRes = await client.listTools();
+      const toolMap = new Map(listRes.tools.map((t) => [t.name, t]));
+      expect(Array.from(toolMap.keys()).sort()).toEqual([
+        "obsidian_observe",
+        "obsidian_projects",
+        "obsidian_recall",
+      ]);
+      expect(toolMap.get("obsidian_recall")?.annotations?.readOnlyHint).toBe(
+        true,
+      );
+      expect(toolMap.get("obsidian_projects")?.annotations?.readOnlyHint).toBe(
+        true,
+      );
+      expect(toolMap.get("obsidian_observe")?.annotations?.readOnlyHint).toBe(
+        false,
+      );
+
+      const obsRes = await client.callTool({
+        name: "obsidian_observe",
+        arguments: {
+          title: "Idempotency Key Conflict",
+          pattern: "Duplicate order inserts on retry",
+          cause: "Missing unique index on idempotency_key",
+          fix: "Add unique constraint and return stored order",
+          prevention_rule: "Enforce DB unique index for idempotency keys.",
+          cwd: repoDir,
+          tags: "orders postgres",
+        },
+      });
+      expect(obsRes.isError).toBeFalsy();
+      const obsStruct = obsRes.structuredContent as {
+        project: string;
+        status: string;
+      };
+      expect(obsStruct.project).toBe("orders-api");
+      expect(obsStruct.status).toBe("saved");
+
+      const compactRecall = await client.callTool({
+        name: "obsidian_recall",
+        arguments: {
+          query: "idempotency key",
+          cwd: repoDir,
+        },
+      });
+      expect(compactRecall.isError).toBeFalsy();
+      const compactStruct = compactRecall.structuredContent as {
+        totalMatches: number;
+        matches: Array<{ title: string; cause?: string }>;
+      };
+      expect(compactStruct.totalMatches).toBe(1);
+      expect(compactStruct.matches[0]?.title).toBe("Idempotency Key Conflict");
+      expect(compactStruct.matches[0]?.cause).toBeUndefined();
+
+      const fullRecall = await client.callTool({
+        name: "obsidian_recall",
+        arguments: {
+          query: "idempotency key",
+          cwd: repoDir,
+          include_full: true,
+        },
+      });
+      const fullStruct = fullRecall.structuredContent as {
+        matches: Array<{ cause?: string }>;
+      };
+      expect(fullStruct.matches[0]?.cause).toContain("unique index");
+
+      for (const mode of ["inventory", "recent", "stats", "doctor"] as const) {
+        const modeRes = await client.callTool({
+          name: "obsidian_recall",
+          arguments: { mode, cwd: repoDir },
+        });
+        expect(modeRes.isError).toBeFalsy();
+        expect(
+          (modeRes.structuredContent as { mode: string }).mode,
+        ).toBe(mode);
+      }
+
+      const missingQuery = await client.callTool({
+        name: "obsidian_recall",
+        arguments: { mode: "search" },
+      });
+      expect(missingQuery.isError).toBe(true);
+
+      const blankQuery = await client.callTool({
+        name: "obsidian_recall",
+        arguments: { query: "   " },
+      });
+      expect(blankQuery.isError).toBe(true);
+
+      const invalidSince = await client.callTool({
+        name: "obsidian_recall",
+        arguments: { query: "idempotency", since: "not-a-date" },
+      });
+      expect(invalidSince.isError).toBe(true);
+
+      const zeroMatch = await client.callTool({
+        name: "obsidian_recall",
+        arguments: { query: "nonexistent-topic-xyz", cwd: "   " },
+      });
+      expect(zeroMatch.isError).toBeFalsy();
+      expect((zeroMatch.structuredContent as { totalMatches: number }).totalMatches).toBe(0);
+
+      const updatedObs = await client.callTool({
+        name: "obsidian_observe",
+        arguments: {
+          title: "Idempotency Key Conflict",
+          pattern: "Duplicate order inserts on retry",
+          cause: "Missing unique index on idempotency_key",
+          fix: "Add unique constraint and return stored order idempotently",
+          prevention_rule: "Enforce DB unique index for idempotency keys.",
+          cwd: repoDir,
+          overwrite: true,
+        },
+      });
+      expect(updatedObs.isError).toBeFalsy();
+      const updatedStruct = updatedObs.structuredContent as {
+        isUpdate: boolean;
+        status: string;
+      };
+      expect(updatedStruct.isUpdate).toBe(true);
+      expect(updatedStruct.status).toBe("updated");
+
+      const allProjectsRes = await client.callTool({
+        name: "obsidian_projects",
+        arguments: {},
+      });
+      expect(allProjectsRes.isError).toBeFalsy();
+      expect(
+        (allProjectsRes.structuredContent as { projects: Array<{ name: string }> })
+          .projects[0]?.name,
+      ).toBe("orders-api");
+
+      const unmatchedProjectsRes = await client.callTool({
+        name: "obsidian_projects",
+        arguments: { query: "unrelated-xyz" },
+      });
+      expect(unmatchedProjectsRes.isError).toBeFalsy();
+      expect(
+        (unmatchedProjectsRes.structuredContent as { matched: unknown[] }).matched,
+      ).toHaveLength(0);
+
+      const projectsRes = await client.callTool({
+        name: "obsidian_projects",
+        arguments: { query: "orders" },
+      });
+      expect(projectsRes.isError).toBeFalsy();
+      const projStruct = projectsRes.structuredContent as {
+        resolvedProject: string;
+        totalProjects: number;
+      };
+      expect(projStruct.resolvedProject).toBe("orders-api");
+      expect(projStruct.totalProjects).toBe(1);
+    } finally {
+      await client.close();
+      await server.close();
+      indexManager.dispose();
+    }
+  });
+
+  it("communicates cleanly over compiled stdio entrypoint without stdout framing pollution", async () => {
+    const vault = await makeTempDir("mcp-stdio-vault-");
+
+    const { stdout: verOut } = await execFileAsync(process.execPath, [
+      DIST_ENTRY,
+      "--version",
+    ]);
+    expect(verOut.trim()).toBe("0.1.0");
+
+    const { stdout: helpOut } = await execFileAsync(process.execPath, [
+      DIST_ENTRY,
+      "--help",
+    ]);
+    expect(helpOut).toContain("obsidian-memory-mcp");
+    expect(helpOut).toContain("--vault <path>");
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [DIST_ENTRY, "--vault", vault],
+      stderr: "pipe",
+    });
+
+    const stderrChunks: string[] = [];
+    transport.stderr?.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk.toString("utf8"));
+    });
+
+    const client = new Client({ name: "stdio-test-client", version: "1.0.0" });
+    await client.connect(transport);
+
+    try {
+      const tools = await client.listTools();
+      expect(tools.tools).toHaveLength(3);
+
+      const saved = await client.callTool({
+        name: "obsidian_observe",
+        arguments: {
+          title: "Stdio Transport Check",
+          pattern: "Stdout logging breaks JSON-RPC",
+          cause: "console.log writes to stdout",
+          fix: "Write internal logs only to stderr",
+          prevention_rule: "Never use console.log in stdio MCP servers.",
+          scope: "global",
+          category: "gotcha",
+        },
+      });
+      expect(saved.isError).toBeFalsy();
+
+      const recalled = await client.callTool({
+        name: "obsidian_recall",
+        arguments: { query: "stdio transport" },
+      });
+      expect(recalled.isError).toBeFalsy();
+      const struct = recalled.structuredContent as { totalMatches: number };
+      expect(struct.totalMatches).toBe(1);
+      expect(stderrChunks.join("")).toBe("");
+    } finally {
+      await client.close();
+    }
+  });
+});

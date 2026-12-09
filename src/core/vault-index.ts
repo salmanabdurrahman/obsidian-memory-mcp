@@ -455,7 +455,7 @@ export class VaultIndexManager {
     params: RecallParams,
     defaultCwd: string = process.cwd(),
   ): Promise<RecallSearchResult> {
-    const activeCwd = params.cwd ?? defaultCwd;
+    const activeCwd = params.cwd?.trim() || defaultCwd;
     const [idx, aliases, detectedProject] = await Promise.all([
       this.ensureVaultIndex(false),
       this.projectResolver.loadProjectAliases(),

@@ -257,7 +257,7 @@ export class NoteWriter {
   ): Promise<ObserveNoteResult> {
     const scope = params.scope ?? "project";
     const category = params.category ?? "gotcha";
-    const activeCwd = params.cwd ?? defaultCwd;
+    const activeCwd = params.cwd?.trim() || defaultCwd;
     const queueKey =
       scope === "project"
         ? "__project_scope__"

@@ -1,7 +1,5 @@
 # obsidian-memory-mcp
 
-> **Note:** This repository currently implements the core engine modules (`src/core/`) and unit test suite (`tests/`). The runnable stdio MCP server entrypoint (`src/index.ts` → `dist/index.js`) is upcoming.
-
 Local Model Context Protocol (MCP) server for structured, zero-setup Obsidian agent memory with BM25 recall ranking, 4-pillar technical note capture, and anti-fragmentation project hub resolution.
 
 Designed to share a single centralized Obsidian vault (`~/Documents/Obsidian Vault/Agent-Memory/`) across multiple coding harnesses (such as Antigravity, Claude Code, OpenCode, Codex, and Cursor) alongside Pi's native extension.
@@ -27,7 +25,15 @@ npm run build
 
 ## Configuration
 
-The vault directory defaults to `~/Documents/Obsidian Vault/Agent-Memory` and can be overridden with the `OBSIDIAN_MEMORY_VAULT_PATH` environment variable.
+The vault directory defaults to `~/Documents/Obsidian Vault/Agent-Memory` and can be overridden with the `OBSIDIAN_MEMORY_VAULT_PATH` environment variable or `--vault <path>`.
+
+CLI options:
+
+```bash
+node dist/index.js --vault "/path/to/Agent-Memory"
+node dist/index.js --version
+node dist/index.js --help
+```
 
 Example stdio client entry (`mcp_config.json`):
 
@@ -42,10 +48,14 @@ Example stdio client entry (`mcp_config.json`):
 }
 ```
 
+Pass `cwd` (active workspace path) or `project` in `obsidian_recall` and `obsidian_observe` tool calls so Git repository and worktree detection resolves the right hub regardless of the MCP process working directory.
+
 ## Project Layout
 
 ```txt
 src/
+├── index.ts                 # CLI flags and stdio MCP transport entrypoint
+├── server.ts                # McpServer setup, instructions, and tool registrations
 └── core/
     ├── config.ts            # Vault path resolution, limits, stopwords, and alias defaults
     ├── types.ts             # Shared domain interfaces for notes, search, and diagnostics
@@ -58,10 +68,9 @@ tests/
 ├── markdown.test.ts         # Markdown, 4-pillar parsing, and truncation tests
 ├── project-resolver.test.ts # Alias, token-boundary, Git repo, and worktree tests
 ├── vault-index.test.ts      # BM25 ranking, filter, inventory, stats, and doctor tests
-└── note-writer.test.ts      # Atomic writes, collisions, overwrite, and concurrency tests
+├── note-writer.test.ts      # Atomic writes, collisions, overwrite, and concurrency tests
+└── mcp-server.test.ts       # In-memory and stdio MCP server integration tests
 ```
-
-The stdio MCP server layer (`src/server.ts`, `src/index.ts` -> `dist/index.js`) builds on top of these core modules.
 
 ## License
 

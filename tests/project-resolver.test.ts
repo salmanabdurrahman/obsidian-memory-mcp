@@ -87,6 +87,8 @@ describe("project-resolver", () => {
     ];
     expect(searchProjects("api", hubs, false)).toHaveLength(2);
     expect(searchProjects("api", hubs, true)).toHaveLength(0);
+    expect(searchProjects("---", hubs, false)).toHaveLength(0);
+    expect(searchProjects("   ", hubs, false)).toHaveLength(0);
     expect(searchProjects("bisakerja", hubs, true)).toEqual([
       { name: "bisakerja-api", count: 4 },
     ]);

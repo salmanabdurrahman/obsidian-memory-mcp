@@ -46,6 +46,7 @@ export function searchProjects(
 ): ProjectInfo[] {
   const q = query.toLowerCase().trim();
   const qNorm = q.replace(/[-_.]+/g, "");
+  if (!q || qNorm.length === 0) return [];
   const tokens = q
     .split(/[-_.]+/)
     .filter(
@@ -70,7 +71,7 @@ export function searchProjects(
     if (
       pl.includes(q) ||
       (pl.length >= 4 && q.includes(pl)) ||
-      plNorm.includes(qNorm) ||
+      (qNorm.length > 0 && plNorm.includes(qNorm)) ||
       (plNorm.length >= 4 && qNorm.includes(plNorm))
     ) {
       return true;
