@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+
+# Build and package output
+/dist/
+/out/
+*.tgz
+
+# Test and coverage output
+/coverage/
+*.lcov
+.nyc_output/
+
+# TypeScript and tool caches
+*.tsbuildinfo
+.cache/
+
+# Local logs and temporary artifacts
+logs/
+*.log
+/tmp/
+/temp/
+
+# Environment and secret files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
