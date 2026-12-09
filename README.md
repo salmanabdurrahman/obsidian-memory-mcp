@@ -1,6 +1,6 @@
 # obsidian-memory-mcp
 
-> **Note:** This repository is at the initial foundation stage (`src/core/config.ts` and `src/core/types.ts`). Core engine modules and the runnable stdio MCP entrypoint (`src/index.ts` → `dist/index.js`) are not implemented yet.
+> **Note:** This repository currently implements the core engine modules (`src/core/`) and unit test suite (`tests/`). The runnable stdio MCP server entrypoint (`src/index.ts` → `dist/index.js`) is upcoming.
 
 Local Model Context Protocol (MCP) server for structured, zero-setup Obsidian agent memory with BM25 recall ranking, 4-pillar technical note capture, and anti-fragmentation project hub resolution.
 
@@ -47,13 +47,21 @@ Example stdio client entry (`mcp_config.json`):
 ```txt
 src/
 └── core/
-    ├── config.ts   # Vault path resolution, limits, stopwords, and alias defaults
-    └── types.ts    # Shared domain interfaces for notes, search, and diagnostics
+    ├── config.ts            # Vault path resolution, limits, stopwords, and alias defaults
+    ├── types.ts             # Shared domain interfaces for notes, search, and diagnostics
+    ├── markdown.ts          # Frontmatter, 4-pillar fence-aware parsing, tokenization, truncation
+    ├── project-resolver.ts  # Worktree-safe Git root detection, .aliases.json, hub resolution
+    ├── vault-index.ts       # Concurrent indexer, TTL/mtime cache, BM25 ranking, diagnostics
+    └── note-writer.ts       # Serialized atomic 4-pillar writer, collision & duplicate checks
 tests/
-└── config.test.ts  # Configuration and vault path resolution unit tests
+├── config.test.ts           # Configuration and vault path resolution tests
+├── markdown.test.ts         # Markdown, 4-pillar parsing, and truncation tests
+├── project-resolver.test.ts # Alias, token-boundary, Git repo, and worktree tests
+├── vault-index.test.ts      # BM25 ranking, filter, inventory, stats, and doctor tests
+└── note-writer.test.ts      # Atomic writes, collisions, overwrite, and concurrency tests
 ```
 
-The core engine modules (Markdown parsing, project resolution, BM25 indexing, atomic note writing) and the stdio MCP server entrypoint (`src/index.ts` -> `dist/index.js`) build on top of this foundation.
+The stdio MCP server layer (`src/server.ts`, `src/index.ts` -> `dist/index.js`) builds on top of these core modules.
 
 ## License
 
