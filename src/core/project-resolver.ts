@@ -25,7 +25,7 @@ export function isPiAgentPath(targetPath: string): boolean {
   );
 }
 
-/** Sanitize a project hub name into a safe single directory name. */
+/** Sanitize a project hub name into a safe single directory name bounded to 100 chars. */
 export function sanitizeProjectName(name: string): string {
   const sanitized = name
     .replace(/\0/g, "")
@@ -34,7 +34,9 @@ export function sanitizeProjectName(name: string): string {
     .replace(/[^a-zA-Z0-9_.-]/g, "-")
     .replace(/^[.-]+|[.-]+$/g, "")
     .replace(/-+/g, "-")
-    .trim();
+    .trim()
+    .slice(0, 100)
+    .replace(/[.-]+$/, "");
   return sanitized || "default-project";
 }
 
@@ -100,7 +102,13 @@ export function resolveProjectName(
   const lower = sanitized.toLowerCase();
   const existingList = existingProjects;
 
-  const aliasTarget = aliases[lower];
+  const rawAliasTarget = Object.hasOwn(aliases, lower)
+    ? aliases[lower]
+    : undefined;
+  const aliasTarget =
+    typeof rawAliasTarget === "string" && rawAliasTarget.trim()
+      ? sanitizeProjectName(rawAliasTarget)
+      : undefined;
   if (aliasTarget) {
     return {
       resolved: aliasTarget,
@@ -222,6 +230,8 @@ export function resolveProjectName(
   };
 }
 
+const MAX_DETECTED_PROJECT_CACHE = 256;
+
 /**
  * Stateful project detector and alias loader scoped to a single Obsidian vault path.
  */
@@ -234,7 +244,7 @@ export class ProjectResolver {
   } | null = null;
   private readonly detectedProjectCache = new Map<
     string,
-    { project: string; isGit: boolean }
+    { project: string; isGit: boolean; checkedAt: number }
   >();
 
   constructor(vaultPath: string) {
@@ -259,7 +269,11 @@ export class ProjectResolver {
       return this.cachedAliases.value;
     }
 
-    const merged: Record<string, string> = { ...KNOWN_PROJECT_ALIASES };
+    const merged = Object.create(null) as Record<string, string>;
+    for (const [k, v] of Object.entries(KNOWN_PROJECT_ALIASES)) {
+      merged[k] = v;
+    }
+
     let mtimeMs = 0;
     try {
       const st = await statAsync(aliasesFile);
@@ -273,8 +287,16 @@ export class ProjectResolver {
       );
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         for (const [key, val] of Object.entries(parsed)) {
-          if (typeof val === "string" && key.trim() && val.trim()) {
-            merged[key.trim().toLowerCase()] = val.trim();
+          const normKey = key.trim().toLowerCase();
+          if (
+            typeof val === "string" &&
+            normKey &&
+            normKey !== "__proto__" &&
+            normKey !== "constructor" &&
+            normKey !== "prototype" &&
+            val.trim()
+          ) {
+            merged[normKey] = sanitizeProjectName(val);
           }
         }
       }
@@ -292,14 +314,21 @@ export class ProjectResolver {
    */
   async detectProject(cwd: string): Promise<string> {
     const normalizedCwd = resolve(cwd);
+    const now = Date.now();
     const cached = this.detectedProjectCache.get(normalizedCwd);
     if (cached) {
-      if (cached.isGit) return cached.project;
-      try {
-        await accessAsync(join(normalizedCwd, ".git"), constants.F_OK);
-        // .git appeared since non-git detection; fall through to refresh
-      } catch {
+      if (cached.isGit) {
+        this.detectedProjectCache.delete(normalizedCwd);
+        this.detectedProjectCache.set(normalizedCwd, cached);
         return cached.project;
+      }
+      if (now - cached.checkedAt < VAULT_STATUS_CACHE_TTL_MS) {
+        try {
+          await accessAsync(join(normalizedCwd, ".git"), constants.F_OK);
+          // .git appeared since non-git detection; fall through to refresh
+        } catch {
+          return cached.project;
+        }
       }
     }
 
@@ -343,7 +372,18 @@ export class ProjectResolver {
       }
     }
 
-    this.detectedProjectCache.set(normalizedCwd, { project: detected, isGit });
+    this.detectedProjectCache.delete(normalizedCwd);
+    if (this.detectedProjectCache.size >= MAX_DETECTED_PROJECT_CACHE) {
+      const oldestKey = this.detectedProjectCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.detectedProjectCache.delete(oldestKey);
+      }
+    }
+    this.detectedProjectCache.set(normalizedCwd, {
+      project: detected,
+      isGit,
+      checkedAt: now,
+    });
     return detected;
   }
 }

@@ -286,4 +286,23 @@ created: 2026-12-07
       );
     }
   });
+
+  it("reports missing vaults explicitly and enforces MAX_NOTE_BYTES on upsert", async () => {
+    const missingPath = join(tmpdir(), `missing-vault-${Date.now()}-${Math.random()}`);
+    const missingManager = new VaultIndexManager(missingPath);
+    const missingRecall = await missingManager.runRecallSearch({ query: "test" });
+    expect(missingRecall.ok).toBe(false);
+    const missingReport = await missingManager.buildVaultReport("inventory");
+    expect(missingReport.ok).toBe(false);
+
+    const vault = await createTestVault();
+    const manager = new VaultIndexManager(vault);
+    await manager.ensureVaultIndex(true);
+    const oversizedPath = join(vault, "global", "gotchas", "2026-12-08-huge.md");
+    const hugeRaw = `---\ntitle: "Huge"\n---\n${"x".repeat(500_100)}`;
+    await writeFile(oversizedPath, hugeRaw, "utf8");
+    await manager.upsertNoteInIndex(oversizedPath, hugeRaw);
+    const idx = await manager.ensureVaultIndex(false);
+    expect(idx.notes.has(oversizedPath)).toBe(false);
+  });
 });

@@ -214,10 +214,10 @@ category: "gotcha"
     const { writer } = await setupWriter();
     const res = await writer.observeNote({
       title: "Brand New Overwrite Note",
-      pattern: "P",
-      cause: "C",
-      fix: "F",
-      prevention_rule: "R",
+      pattern: "Patterns in logs show retries",
+      cause: "Caused by timeout",
+      fix: "Fixed the race condition",
+      prevention_rule: "Rules must be strict",
       scope: "global",
       category: "preference",
       overwrite: true,
@@ -225,5 +225,61 @@ category: "gotcha"
     expect(res.status).toBe("saved");
     expect(res.isUpdate).toBe(false);
     expect(res.category).toBe("preference");
+
+    const written = await readFile(res.path, "utf8");
+    expect(written).toContain("- **Symptom**: Patterns in logs show retries");
+    expect(written).toContain("- **Root Cause**: Caused by timeout");
+    expect(written).toContain("- **Resolution**: Fixed the race condition");
+    expect(written).toContain("- **Rule**: Rules must be strict");
+  });
+
+  it("sorts versioned collision suffixes numerically and avoids overwriting unrelated non-ASCII notes", async () => {
+    const { vault, writer } = await setupWriter();
+    const dir = join(vault, "projects", "num-app");
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, "2026-12-01-cache-bug-9.md"),
+      "---\ntitle: \"Cache Bug\"\ncreated: 2026-12-01\n---\n",
+      "utf8",
+    );
+    await writeFile(
+      join(dir, "2026-12-01-cache-bug-10.md"),
+      "---\ntitle: \"Cache Bug\"\ncreated: 2026-12-01\n---\n",
+      "utf8",
+    );
+
+    const updated10 = await writer.observeNote({
+      title: "Cache Bug",
+      pattern: "P",
+      cause: "C",
+      fix: "Updated 10",
+      prevention_rule: "R",
+      scope: "project",
+      project: "num-app",
+      overwrite: true,
+    });
+    expect(basename(updated10.path)).toBe("2026-12-01-cache-bug-10.md");
+
+    const jpA = await writer.observeNote({
+      title: "メモA",
+      pattern: "PA",
+      cause: "CA",
+      fix: "FA",
+      prevention_rule: "RA",
+      scope: "project",
+      project: "num-app",
+      overwrite: true,
+    });
+    const jpB = await writer.observeNote({
+      title: "メモB",
+      pattern: "PB",
+      cause: "CB",
+      fix: "FB",
+      prevention_rule: "RB",
+      scope: "project",
+      project: "num-app",
+      overwrite: true,
+    });
+    expect(jpA.path).not.toBe(jpB.path);
   });
 });

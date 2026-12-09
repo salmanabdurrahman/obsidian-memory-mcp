@@ -6,7 +6,7 @@ import {
   unlink as unlinkAsync,
   writeFile as writeFileAsync,
 } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { GLOBAL_SUBDIR } from "./config.js";
 import {
   cleanPillarText,
@@ -143,26 +143,34 @@ export async function findExistingNotePath(
     return null;
   }
 
-  const exactSlugRegex = new RegExp(
-    `^\\d{4}-\\d{2}-\\d{2}-${escapeRegExp(slug)}\\.md$`,
-  );
-  const exactMatches = entries
-    .filter((name) => exactSlugRegex.test(name))
-    .sort();
-  const latestExact = exactMatches[exactMatches.length - 1];
-  if (latestExact !== undefined) {
-    return join(targetDir, latestExact);
-  }
+  if (slug !== "note") {
+    const exactSlugRegex = new RegExp(
+      `^\\d{4}-\\d{2}-\\d{2}-${escapeRegExp(slug)}\\.md$`,
+    );
+    const exactMatches = entries
+      .filter((name) => exactSlugRegex.test(name))
+      .sort();
+    const latestExact = exactMatches[exactMatches.length - 1];
+    if (latestExact !== undefined) {
+      return join(targetDir, latestExact);
+    }
 
-  const versionedSlugRegex = new RegExp(
-    `^\\d{4}-\\d{2}-\\d{2}-${escapeRegExp(slug)}-\\d+\\.md$`,
-  );
-  const versionedMatches = entries
-    .filter((name) => versionedSlugRegex.test(name))
-    .sort();
-  const latestVersioned = versionedMatches[versionedMatches.length - 1];
-  if (latestVersioned !== undefined) {
-    return join(targetDir, latestVersioned);
+    const versionedSlugRegex = new RegExp(
+      `^\\d{4}-\\d{2}-\\d{2}-${escapeRegExp(slug)}-(\\d+)\\.md$`,
+    );
+    const versionedMatches = entries
+      .filter((name) => versionedSlugRegex.test(name))
+      .sort((a, b) => {
+        const dateCmp = a.slice(0, 10).localeCompare(b.slice(0, 10));
+        if (dateCmp !== 0) return dateCmp;
+        const aNum = Number(a.match(versionedSlugRegex)?.[1] ?? 0);
+        const bNum = Number(b.match(versionedSlugRegex)?.[1] ?? 0);
+        return aNum - bNum;
+      });
+    const latestVersioned = versionedMatches[versionedMatches.length - 1];
+    if (latestVersioned !== undefined) {
+      return join(targetDir, latestVersioned);
+    }
   }
 
   const targetTitleLower = cleanTitle.toLowerCase();
@@ -250,6 +258,12 @@ export class NoteWriter {
     return next;
   }
 
+  /** Wait for all currently queued write operations to finish. */
+  async flush(): Promise<void> {
+    if (this.directoryQueues.size === 0) return;
+    await Promise.allSettled(Array.from(this.directoryQueues.values()));
+  }
+
   /** Format, deduplicate, and persist a 4-pillar memory note to the Obsidian vault. */
   async observeNote(
     params: ObserveNoteInput,
@@ -258,6 +272,7 @@ export class NoteWriter {
     const scope = params.scope ?? "project";
     const category = params.category ?? "gotcha";
     const activeCwd = params.cwd?.trim() || defaultCwd;
+    const explicitProject = params.project?.trim();
     const queueKey =
       scope === "project"
         ? "__project_scope__"
@@ -273,12 +288,12 @@ export class NoteWriter {
       const [latestIdx, aliases, detectedProject] = await Promise.all([
         this.indexManager.ensureVaultIndex(false),
         this.indexManager.projectResolver.loadProjectAliases(),
-        params.project
-          ? Promise.resolve(params.project)
+        explicitProject
+          ? Promise.resolve(explicitProject)
           : this.indexManager.projectResolver.detectProject(activeCwd),
       ]);
 
-      const rawProject = params.project || detectedProject;
+      const rawProject = explicitProject || detectedProject;
       const projectResolution = resolveProjectName(
         rawProject,
         Array.from(latestIdx.projectDirs),
@@ -286,14 +301,26 @@ export class NoteWriter {
       );
       const projectName = projectResolution.resolved;
 
-      const targetDir =
+      const scopeRoot = resolve(
+        this.indexManager.vaultPath,
+        scope === "project" ? "projects" : "global",
+      );
+      const targetDir = resolve(
+        scopeRoot,
         scope === "project"
-          ? join(this.indexManager.vaultPath, "projects", projectName)
-          : join(
-              this.indexManager.vaultPath,
-              "global",
-              GLOBAL_SUBDIR[category] ?? "gotchas",
-            );
+          ? projectName
+          : (GLOBAL_SUBDIR[category] ?? "gotchas"),
+      );
+      const relTarget = relative(scopeRoot, targetDir);
+      if (
+        !relTarget ||
+        relTarget.startsWith("..") ||
+        isAbsolute(relTarget)
+      ) {
+        throw new Error(
+          `Resolved target directory escapes vault scope: ${targetDir}`,
+        );
+      }
 
       const previousProjects = Array.from(latestIdx.projectDirs)
         .map((name) => ({

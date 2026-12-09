@@ -25,9 +25,21 @@ describe("markdown helpers", () => {
     expect(slugify("alpha beta gamma delta", 12)).toBe("alpha-beta");
   });
 
-  it("cleans pillar label prefixes and tags", () => {
+  it("cleans explicit pillar label prefixes without corrupting prose", () => {
     expect(cleanPillarText("- **Symptom**: Cache miss loop", "Symptom|Pattern")).toBe(
       "Cache miss loop",
+    );
+    expect(cleanPillarText("**Fix:** Use lock", "Resolution|Fix")).toBe(
+      "Use lock",
+    );
+    expect(cleanPillarText("Fixed the race condition", "Resolution|Fix")).toBe(
+      "Fixed the race condition",
+    );
+    expect(cleanPillarText("Rules must be strict", "Rule|Prevention Rule")).toBe(
+      "Rules must be strict",
+    );
+    expect(cleanPillarText("Caused by stale cache", "Root Cause|Cause")).toBe(
+      "Caused by stale cache",
     );
     expect(cleanTagsInput("Auth, Redis, Race-Condition, AUTH")).toEqual([
       "auth",
@@ -35,6 +47,8 @@ describe("markdown helpers", () => {
       "race-condition",
       "auth",
     ]);
+    expect(slugify("Café Résumé Fix")).toBe("cafe-resume-fix");
+    expect(tokenizeSearchTerms("Café résumé", false)).toEqual(["cafe", "resume"]);
   });
 
   it("strips legacy observed footers and formats local YYYY-MM-DD", () => {
@@ -134,6 +148,28 @@ created: 2026-12-01
     expect(indexed.hasLegacyFooter).toBe(true);
     expect(indexed.hasMixedCaseTag).toBe(false);
     expect(indexed.allTokens.has("mtime")).toBe(true);
+
+    const topLevelFile = join(vaultPath, "projects", "README.md");
+    const topIndexed = parseIndexedNote(vaultPath, topLevelFile, raw, 1000, raw.length);
+    expect(topIndexed.projectDir).toBeUndefined();
+
+    const dashedTitleRaw = `---
+title: "Fix --- Race"
+tags: [cache]
+created: 2026-12-01
+---
+
+## Fix
+\`\`\`diff
+--- a/file.ts
++++ b/file.ts
+\`\`\`
+- **Resolution**: Keep fence dashes intact
+`;
+    const dashedIndexed = parseIndexedNote(vaultPath, file, dashedTitleRaw, 1000, dashedTitleRaw.length);
+    expect(dashedIndexed.body).not.toContain("tags: [cache]");
+    expect(dashedIndexed.pillars.fix).toContain("--- a/file.ts");
+    expect(dashedIndexed.pillars.fix).toContain("Keep fence dashes intact");
   });
 
   it("strips stopwords unless all terms are stopwords", () => {

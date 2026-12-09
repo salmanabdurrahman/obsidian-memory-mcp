@@ -117,6 +117,10 @@ export type RecallSearchResult =
       includeFull: boolean;
       totalMatches: number;
       matches: RecallMatchItem[];
+      vaultMeta: {
+        noteCount: number;
+        projectHubs: number;
+      };
     };
 
 /** Structured inventory/recent report payload returned by `obsidian_recall`. */

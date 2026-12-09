@@ -30,10 +30,33 @@ describe("project-resolver", () => {
     return dir;
   }
 
-  it("sanitizes unsafe path characters in project names", () => {
+  it("sanitizes unsafe path characters and bounds long project names", () => {
     expect(sanitizeProjectName("../evil/repo")).toBe("evil-repo");
     expect(sanitizeProjectName("..")).toBe("default-project");
     expect(sanitizeProjectName("my app@v2")).toBe("my-app-v2");
+    expect(sanitizeProjectName("a".repeat(150)).length).toBeLessThanOrEqual(100);
+  });
+
+  it("handles prototype-named projects and sanitizes .aliases.json targets safely", async () => {
+    const existing = ["pi-agent"];
+    expect(resolveProjectName("constructor", existing).resolved).toBe("constructor");
+    expect(resolveProjectName("__proto__", existing).resolved).toBe("__proto__");
+
+    const vault = await makeTempDir("vault-alias-sec-");
+    await writeFile(
+      join(vault, ".aliases.json"),
+      JSON.stringify({
+        evil: "../../outside",
+        constructor: "bad",
+      }),
+      "utf8",
+    );
+    const resolver = new ProjectResolver(vault);
+    const aliases = await resolver.loadProjectAliases();
+    expect(resolveProjectName("evil", existing, aliases).resolved).toBe("outside");
+    expect(resolveProjectName("constructor", existing, aliases).resolved).toBe(
+      "constructor",
+    );
   });
 
   it("resolves built-in aliases, normalized names, and token boundaries without false generic routing", () => {

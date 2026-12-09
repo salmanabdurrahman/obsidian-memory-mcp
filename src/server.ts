@@ -389,14 +389,7 @@ export function createMemoryServer(
           };
         }
 
-        const [statusSnapshot, projects] = await Promise.all([
-          indexManager.checkVaultStatus(false),
-          indexManager.getProjectsWithCounts(false),
-        ]);
-        const formatted = indexManager.formatRecallSearchResponse(searchRes, {
-          noteCount: statusSnapshot.noteCount,
-          projectHubs: projects.length,
-        });
+        const formatted = indexManager.formatRecallSearchResponse(searchRes);
 
         const structured = {
           mode: "search",
@@ -472,6 +465,14 @@ export function createMemoryServer(
     },
     async (params) => {
       try {
+        const readable = await indexManager.assertVaultReadable();
+        if (!readable.ok) {
+          return {
+            content: [{ type: "text", text: readable.error }],
+            isError: true,
+          };
+        }
+
         const [projects, aliases] = await Promise.all([
           indexManager.getProjectsWithCounts(false),
           indexManager.projectResolver.loadProjectAliases(),

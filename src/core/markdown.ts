@@ -116,7 +116,8 @@ export function truncateHead(
 
 /** Convert a note title into a URL/filename-safe kebab-case slug bounded by `maxLen`. */
 export function slugify(text: string, maxLen = 60): string {
-  const words = text
+  const normalized = text.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+  const words = normalized
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
     .trim()
@@ -132,11 +133,14 @@ export function slugify(text: string, maxLen = 60): string {
   return (slug || "note").slice(0, maxLen).replace(/-+$/, "");
 }
 
-/** Strip leading bullet/bold label prefixes from a 4-pillar line or value. */
+/**
+ * Strip explicit leading markdown/colon label prefixes (e.g. `- **Symptom**: `, `**Fix:** `, `Root Cause: `)
+ * without corrupting ordinary prose that starts with words like `Fixed`, `Rules`, or `Caused`.
+ */
 export function cleanPillarText(text: string, labelRegexStr: string): string {
   const cleaned = text.trim();
   const regex = new RegExp(
-    `^[-*\\s]*(?:\\*\\*)?(?:${labelRegexStr})(?:\\*\\*)?:?\\s*`,
+    `^\\s*(?:[-*]\\s+)?(?:\\*\\*(?:${labelRegexStr}):?\\*\\*:?|(?:${labelRegexStr}):)\\s*`,
     "i",
   );
   return cleaned.replace(regex, "").trim();
@@ -184,6 +188,11 @@ export function extractFrontmatter(raw: string): string {
   return match?.[1] ?? "";
 }
 
+/** Strip line-anchored YAML frontmatter from the top of a Markdown file. */
+export function stripFrontmatter(raw: string): string {
+  return raw.replace(/^---\r?\n(?:[\s\S]*?\r?\n)?---(?:\r?\n|$)/, "");
+}
+
 /** Parse the `created` (`YYYY-MM-DD`) field from note frontmatter. */
 export function parseCreatedDateFromNote(raw: string): string | null {
   const fm = extractFrontmatter(raw);
@@ -210,7 +219,7 @@ export function parseTitleFromNote(raw: string, fallbackName: string): string {
     }
   }
 
-  const body = raw.replace(/^---\r?\n(?:[\s\S]*?\r?\n)?---(?:\r?\n|$)/, "");
+  const body = stripFrontmatter(raw);
   const h1Match = body.match(/^#\s+(.+)$/m);
   const h1Captured = h1Match?.[1];
   if (h1Captured && h1Captured.trim()) {
@@ -220,12 +229,13 @@ export function parseTitleFromNote(raw: string, fallbackName: string): string {
   return fallbackName;
 }
 
-/** Tokenize text into lowercase alphanumeric terms, optionally removing stopwords. */
+/** Tokenize text into lowercase alphanumeric terms, folding diacritics and optionally removing stopwords. */
 export function tokenizeSearchTerms(
   text: string,
   stripStopwords = true,
 ): string[] {
-  const rawTokens = text
+  const normalized = text.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+  const rawTokens = normalized
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter((t) => t.length >= 2 || t === "x" || /^\d$/.test(t));
@@ -302,7 +312,7 @@ export function parseStatusFromNote(raw: string): string | null {
  * while ignoring `##` headings inside fenced code blocks.
  */
 export function parsePillars(raw: string): NotePillars {
-  const body = stripObservedFooter(raw.replace(/^---[\s\S]*?---\r?\n*/, ""));
+  const body = stripObservedFooter(stripFrontmatter(raw));
   const lines = body.split(/\r?\n/);
 
   type PillarKey = "symptom" | "cause" | "fix" | "rule";
@@ -369,7 +379,7 @@ export function parsePillars(raw: string): NotePillars {
       }
     }
 
-    if (activeSection && trimmed.length > 0 && !trimmed.startsWith("---")) {
+    if (activeSection && trimmed.length > 0 && (activeFence || !trimmed.startsWith("---"))) {
       buckets[activeSection].push(trimmed);
     }
   }
@@ -406,14 +416,14 @@ export function parseIndexedNote(
 
   if (segments[0] === "global") {
     scopeDir = "global";
-    if (segments.length >= 2) categoryDir = segments[1];
+    if (segments.length >= 3) categoryDir = segments[1];
   } else if (segments[0] === "projects") {
     scopeDir = "project";
-    if (segments.length >= 2) projectDir = segments[1];
+    if (segments.length >= 3) projectDir = segments[1];
   }
 
   const title = parseTitleFromNote(raw, basename(file, ".md"));
-  const rawBody = raw.replace(/^---[\s\S]*?---\r?\n*/, "");
+  const rawBody = stripFrontmatter(raw);
   const body = stripObservedFooter(rawBody);
   const hasLegacyFooter = body.length < rawBody.length;
   const { tags, hasMixedCaseTag } = parseTagsFromNote(raw);

@@ -343,6 +343,13 @@ export class VaultIndexManager {
     try {
       const st = await statAsync(resolvedPath);
       if (this.generation !== startGen) return;
+      if (!st.isFile() || st.size > MAX_NOTE_BYTES) {
+        this.indexState.notes.delete(resolvedPath);
+        this.inFlightUpserts.delete(resolvedPath);
+        this.recomputeIndexStats();
+        this.invalidateStatusCache();
+        return;
+      }
       const parsed = parseIndexedNote(
         this.vaultPath,
         resolvedPath,
@@ -387,12 +394,20 @@ export class VaultIndexManager {
           noteCount: 0,
         };
       } else {
-        await accessAsync(this.vaultPath, constants.R_OK | constants.W_OK);
+        await accessAsync(this.vaultPath, constants.R_OK);
+        let isWritable = true;
+        try {
+          await accessAsync(this.vaultPath, constants.W_OK);
+        } catch {
+          isWritable = false;
+        }
         const idx = await this.ensureVaultIndex(force);
         const count = idx.notes.size;
         result = {
           isReady: true,
-          statusText: `Memory: ${count} notes`,
+          statusText: isWritable
+            ? `Memory: ${count} notes`
+            : `Memory (read-only): ${count} notes`,
           noteCount: count,
         };
       }
@@ -403,13 +418,25 @@ export class VaultIndexManager {
         statusText:
           code === "ENOENT"
             ? "Memory: Missing Vault"
-            : "Memory: R/W Inaccessible",
+            : "Memory: Unreadable Vault",
         noteCount: 0,
       };
     }
 
     this.cachedVaultStatus = { checkedAt: now, value: result };
     return result;
+  }
+
+  /** Verify that the vault root exists as a readable directory before executing read queries. */
+  async assertVaultReadable(): Promise<{ ok: true } | { ok: false; error: string }> {
+    const status = await this.checkVaultStatus(false);
+    if (!status.isReady) {
+      return {
+        ok: false,
+        error: `${status.statusText} at ${this.vaultPath}`,
+      };
+    }
+    return { ok: true };
   }
 
   /** Return all discovered project hubs sorted by descending note count then name. */
@@ -455,15 +482,21 @@ export class VaultIndexManager {
     params: RecallParams,
     defaultCwd: string = process.cwd(),
   ): Promise<RecallSearchResult> {
+    const readable = await this.assertVaultReadable();
+    if (!readable.ok) {
+      return readable;
+    }
+
     const activeCwd = params.cwd?.trim() || defaultCwd;
+    const explicitProject = params.project?.trim();
     const [idx, aliases, detectedProject] = await Promise.all([
       this.ensureVaultIndex(false),
       this.projectResolver.loadProjectAliases(),
-      params.project
-        ? Promise.resolve(params.project)
+      explicitProject
+        ? Promise.resolve(explicitProject)
         : this.projectResolver.detectProject(activeCwd),
     ]);
-    const rawProject = params.project || detectedProject;
+    const rawProject = explicitProject || detectedProject;
     const currentProject = resolveProjectName(
       rawProject,
       Array.from(idx.projectDirs),
@@ -485,6 +518,8 @@ export class VaultIndexManager {
       new Set(tokenizeSearchTerms(params.query, true)),
     );
     const normalizedPhrase = params.query
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, " ")
       .trim();
@@ -498,6 +533,10 @@ export class VaultIndexManager {
         includeFull,
         totalMatches: 0,
         matches: [],
+        vaultMeta: {
+          noteCount: idx.notes.size,
+          projectHubs: idx.projectDirs.size,
+        },
       };
     }
 
@@ -734,13 +773,17 @@ export class VaultIndexManager {
       includeFull,
       totalMatches: matches.length,
       matches: matches.slice(0, maxResults),
+      vaultMeta: {
+        noteCount: idx.notes.size,
+        projectHubs: idx.projectDirs.size,
+      },
     };
   }
 
   /** Format a successful search result with head truncation applied. */
   formatRecallSearchResponse(
     searchRes: Extract<RecallSearchResult, { ok: true }>,
-    vaultMeta: { noteCount: number; projectHubs: number },
+    vaultMeta: { noteCount: number; projectHubs: number } = searchRes.vaultMeta,
   ): { text: string; truncated: boolean } {
     if (searchRes.totalMatches === 0 && searchRes.matches.length === 0) {
       return {
@@ -797,6 +840,11 @@ export class VaultIndexManager {
       }
   > {
     try {
+      const readable = await this.assertVaultReadable();
+      if (!readable.ok) {
+        return readable;
+      }
+
       const [idx, aliases, detectedProject] = await Promise.all([
         this.ensureVaultIndex(false),
         this.projectResolver.loadProjectAliases(),
@@ -831,7 +879,12 @@ export class VaultIndexManager {
 
       const recentNotes = allNotes
         .slice()
-        .sort((a, b) => (b.created ?? "").localeCompare(a.created ?? ""))
+        .sort(
+          (a, b) =>
+            (b.created ?? "").localeCompare(a.created ?? "") ||
+            b.mtimeMs - a.mtimeMs ||
+            a.title.localeCompare(b.title),
+        )
         .slice(0, Math.max(1, Math.min(limit, 25)));
 
       const recent = recentNotes.map((note) => ({
@@ -926,6 +979,11 @@ export class VaultIndexManager {
       }
   > {
     try {
+      const readable = await this.assertVaultReadable();
+      if (!readable.ok) {
+        return readable;
+      }
+
       const idx = await this.ensureVaultIndex(false);
       let globalCount = 0;
       let projectNotes = 0;
@@ -966,7 +1024,12 @@ export class VaultIndexManager {
         .map(([name, count]) => ({ name, count }))
         .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 
-      const projects = await this.getProjectsWithCounts(false);
+      const projects = Array.from(idx.projectDirs)
+        .map((name) => ({
+          name,
+          count: idx.projectCounts.get(name) ?? 0,
+        }))
+        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
       const singleNoteHubs = projects.filter((p) => p.count === 1).length;
       const topHubs = projects.slice(0, 15);
 

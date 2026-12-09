@@ -104,7 +104,7 @@ export async function runStdioServer(argv: string[] = process.argv.slice(2)): Pr
     return;
   }
 
-  const { server, indexManager } = createMemoryServer({
+  const { server, indexManager, noteWriter } = createMemoryServer({
     vaultPath: options.vaultPath,
     version,
   });
@@ -117,23 +117,36 @@ export async function runStdioServer(argv: string[] = process.argv.slice(2)): Pr
   };
 
   let shuttingDown = false;
-  const shutdown = async (): Promise<void> => {
+  const shutdown = async (shouldExit = true): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    try {
+      await Promise.race([
+        noteWriter.flush(),
+        new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 2_000)),
+      ]);
+    } catch {
+      // Ignore flush errors during teardown
+    }
     indexManager.dispose();
     try {
       await server.close();
     } catch {
       // Ignore transport close errors during teardown
     }
-    process.exit(0);
+    if (shouldExit) {
+      process.exit(0);
+    }
   };
 
   process.once("SIGINT", () => {
-    void shutdown();
+    void shutdown(true);
   });
   process.once("SIGTERM", () => {
-    void shutdown();
+    void shutdown(true);
+  });
+  process.stdin.once("close", () => {
+    void shutdown(false);
   });
 
   await server.connect(transport);

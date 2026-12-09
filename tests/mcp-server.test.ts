@@ -311,4 +311,36 @@ describe("mcp server & stdio entrypoint", () => {
       await client.close();
     }
   });
+
+  it("returns explicit error when vault directory does not exist on read tools", async () => {
+    const missingVault = join(tmpdir(), `missing-mcp-vault-${Date.now()}`);
+    const { server, indexManager } = createMemoryServer({
+      vaultPath: missingVault,
+    });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "missing-vault-client", version: "1.0.0" });
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    try {
+      const recallErr = await client.callTool({
+        name: "obsidian_recall",
+        arguments: { query: "anything" },
+      });
+      expect(recallErr.isError).toBe(true);
+
+      const projErr = await client.callTool({
+        name: "obsidian_projects",
+        arguments: {},
+      });
+      expect(projErr.isError).toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
+      indexManager.dispose();
+    }
+  });
 });
