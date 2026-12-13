@@ -7,7 +7,7 @@ Designed to share a single centralized Obsidian vault (`~/Documents/Obsidian Vau
 ## Features
 
 - **Structured 4-Pillar Notes (`obsidian_observe`)**: Captures non-empty `Pattern`, `Cause`, `Fix`, and `Prevention Rule` in standardized Markdown with lowercase-normalized tags, atomic writes, collision suffixes, `overwrite` refinement, live project directory checks for concurrent agents, and near-duplicate detection.
-- **Ranked Local Recall (`obsidian_recall`)**: Fast in-memory BM25 + coordination ranking across titles, tags, pillars, and body with project affinity boost, status decay, and `inventory` / `recent` / `stats` / `doctor` inspection modes.
+- **Ranked Local Recall (`obsidian_recall`)**: Fast in-memory BM25 + coordination ranking across scoped `global/<category>/` and `projects/<project>/` notes (titles, tags, pillars, and body) with diacritic-folded normalization, preserved multiline pillars in `include_full` mode, project affinity boost, status decay, and `inventory` / `recent` / `stats` / `doctor` inspection modes.
 - **Anti-Fragmentation Project Resolution (`obsidian_projects`)**: Worktree-aware Git root resolution (`git rev-parse --git-common-dir`), built-in and `.aliases.json` alias routing, and token-boundary matching to keep project notes consolidated.
 
 ## Requirements

@@ -114,15 +114,19 @@ export function truncateHead(
   };
 }
 
-/** Convert a note title into a URL/filename-safe kebab-case slug bounded by `maxLen`. */
-export function slugify(text: string, maxLen = 60): string {
-  const normalized = text.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
-  const words = normalized
+/** Normalize text with NFKD diacritic folding, lowercase, and space-separated alphanumeric tokens. */
+export function normalizeForSearch(text: string): string {
+  return text
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
-    .trim()
-    .split(" ")
-    .filter(Boolean);
+    .trim();
+}
+
+/** Convert a note title into a URL/filename-safe kebab-case slug bounded by `maxLen`. */
+export function slugify(text: string, maxLen = 60): string {
+  const words = normalizeForSearch(text).split(" ").filter(Boolean);
 
   let slug = "";
   for (const w of words) {
@@ -234,10 +238,9 @@ export function tokenizeSearchTerms(
   text: string,
   stripStopwords = true,
 ): string[] {
-  const normalized = text.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+  const normalized = normalizeForSearch(text);
   const rawTokens = normalized
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
+    .split(" ")
     .filter((t) => t.length >= 2 || t === "x" || /^\d$/.test(t));
 
   if (!stripStopwords) return rawTokens;
@@ -254,9 +257,10 @@ export function buildTermFreqMap(tokens: string[]): Map<string, number> {
   return tf;
 }
 
-/** Truncate an extracted pillar summary cleanly at `maxLen` characters. */
+/** Collapse multi-line whitespace and truncate an extracted pillar summary at `maxLen` characters. */
 export function truncatePillarText(text: string, maxLen = 320): string {
-  return text.length > maxLen ? `${text.slice(0, maxLen - 3)}...` : text;
+  const compact = text.replace(/\s+/g, " ").trim();
+  return compact.length > maxLen ? `${compact.slice(0, maxLen - 3)}...` : compact;
 }
 
 /** Parse YAML frontmatter tags (inline array or bullet list) and flag mixed-case entries. */
@@ -345,10 +349,11 @@ export function parsePillars(raw: string): NotePillars {
     if (fenceMatch && fenceMatch[1]) {
       const marker: string = fenceMatch[1].charAt(0);
       const length: number = fenceMatch[1].length;
+      const wasInFence = activeFence !== null;
       if (!activeFence) {
-        // Ignore single-line closed inline fences like ```code```
+        // Ignore single-line closed inline fences like ```code``` or ```code``` prose
         const afterOpen = fenceCandidate.slice(length);
-        const inlineClose = new RegExp(`${marker}{${length},}\\s*$`);
+        const inlineClose = new RegExp(`${marker}{${length},}`);
         if (!inlineClose.test(afterOpen)) {
           activeFence = { marker, length };
         }
@@ -359,8 +364,14 @@ export function parsePillars(raw: string): NotePillars {
       ) {
         activeFence = null;
       }
-      if (activeSection && trimmed.length > 0) {
-        buckets[activeSection].push(trimmed);
+      const inFence = wasInFence || activeFence !== null;
+      if (
+        activeSection &&
+        (inFence
+          ? line.trimEnd().length > 0 || buckets[activeSection].length > 0
+          : trimmed.length > 0)
+      ) {
+        buckets[activeSection].push(inFence ? line.trimEnd() : trimmed);
       }
       continue;
     }
@@ -370,17 +381,38 @@ export function parsePillars(raw: string): NotePillars {
       const headingRaw = h2Match?.[1];
       if (headingRaw !== undefined) {
         const heading = headingRaw.trim().toLowerCase();
-        if (heading.startsWith("pattern")) activeSection = "symptom";
-        else if (heading.startsWith("cause")) activeSection = "cause";
-        else if (heading.startsWith("fix")) activeSection = "fix";
-        else if (heading.startsWith("prevention rule")) activeSection = "rule";
-        else activeSection = null;
+        if (heading.startsWith("pattern") || heading.startsWith("symptom")) {
+          activeSection = "symptom";
+        } else if (
+          heading.startsWith("cause") ||
+          heading.startsWith("root cause")
+        ) {
+          activeSection = "cause";
+        } else if (
+          heading.startsWith("fix") ||
+          heading.startsWith("resolution")
+        ) {
+          activeSection = "fix";
+        } else if (
+          heading.startsWith("prevention rule") ||
+          heading === "rule" ||
+          heading.startsWith("rule:") ||
+          heading.startsWith("rule ")
+        ) {
+          activeSection = "rule";
+        } else {
+          activeSection = null;
+        }
         continue;
       }
     }
 
-    if (activeSection && trimmed.length > 0 && (activeFence || !trimmed.startsWith("---"))) {
-      buckets[activeSection].push(trimmed);
+    const isHorizontalRule = /^-{3,}$/.test(trimmed);
+    if (
+      activeSection &&
+      (activeFence || (trimmed.length > 0 && !isHorizontalRule))
+    ) {
+      buckets[activeSection].push(activeFence ? line.trimEnd() : trimmed);
     }
   }
 
@@ -389,7 +421,16 @@ export function parsePillars(raw: string): NotePillars {
     const first = sectionLines[0];
     if (first === undefined) return "";
     sectionLines[0] = cleanPillarText(first, labels[key]);
-    return sectionLines.filter(Boolean).join(" ");
+    while (sectionLines.length > 0 && sectionLines[0]?.trim() === "") {
+      sectionLines.shift();
+    }
+    while (
+      sectionLines.length > 0 &&
+      sectionLines[sectionLines.length - 1]?.trim() === ""
+    ) {
+      sectionLines.pop();
+    }
+    return sectionLines.join("\n");
   };
 
   return {
@@ -414,12 +455,12 @@ export function parseIndexedNote(
   let categoryDir: string | undefined;
   let projectDir: string | undefined;
 
-  if (segments[0] === "global") {
+  if (segments[0] === "global" && segments.length >= 3 && segments[1]) {
     scopeDir = "global";
-    if (segments.length >= 3) categoryDir = segments[1];
-  } else if (segments[0] === "projects") {
+    categoryDir = segments[1];
+  } else if (segments[0] === "projects" && segments.length >= 3 && segments[1]) {
     scopeDir = "project";
-    if (segments.length >= 3) projectDir = segments[1];
+    projectDir = segments[1];
   }
 
   const title = parseTitleFromNote(raw, basename(file, ".md"));
@@ -456,16 +497,19 @@ export function parseIndexedNote(
     projectDir,
     title,
     titleLower: title.toLowerCase(),
+    titleNorm: normalizeForSearch(title),
     tags,
     tagsText,
     created: parseCreatedDateFromNote(raw),
     status: parseStatusFromNote(raw),
     body,
-    bodyLower: body.toLowerCase(),
+    bodyNorm: normalizeForSearch(body),
     pillars,
     titleTf: buildTermFreqMap(titleTokenList),
+    titleTokenCount: titleTokenList.length,
     tagTokens: new Set(tagTokenList),
     pillarTf: buildTermFreqMap(pillarTokenList),
+    pillarTokenCount: pillarTokenList.length,
     bodyTf: buildTermFreqMap(bodyTokenList),
     bodyTokenCount: bodyTokenList.length,
     allTokens,

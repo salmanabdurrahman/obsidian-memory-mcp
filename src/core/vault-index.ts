@@ -16,6 +16,7 @@ import {
 } from "./config.js";
 import {
   cleanTagsInput,
+  normalizeForSearch,
   parseIndexedNote,
   tokenizeSearchTerms,
   truncateHead,
@@ -273,10 +274,18 @@ export class VaultIndexManager {
             if (this.generation !== startGen || this.inFlightUpserts.has(file)) {
               return;
             }
-            this.indexState.notes.set(
+            const parsed = parseIndexedNote(
+              this.vaultPath,
               file,
-              parseIndexedNote(this.vaultPath, file, raw, mtimeMs, size),
+              raw,
+              mtimeMs,
+              size,
             );
+            if (parsed.scopeDir === "other") {
+              this.indexState.notes.delete(file);
+              return;
+            }
+            this.indexState.notes.set(file, parsed);
           } catch {
             if (!this.inFlightUpserts.has(file)) {
               this.indexState.notes.delete(file);
@@ -363,6 +372,13 @@ export class VaultIndexManager {
         st.mtimeMs,
         st.size,
       );
+      if (parsed.scopeDir === "other") {
+        this.indexState.notes.delete(resolvedPath);
+        this.inFlightUpserts.delete(resolvedPath);
+        this.recomputeIndexStats();
+        this.invalidateStatusCache();
+        return;
+      }
       this.indexState.notes.set(resolvedPath, parsed);
       if (this.pendingIndexRefresh) {
         this.inFlightUpserts.set(resolvedPath, parsed);
@@ -530,12 +546,7 @@ export class VaultIndexManager {
     const queryTerms = Array.from(
       new Set(tokenizeSearchTerms(params.query, true)),
     );
-    const normalizedPhrase = params.query
-      .normalize("NFKD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, " ")
-      .trim();
+    const normalizedPhrase = normalizeForSearch(params.query);
 
     if (queryTerms.length === 0) {
       return {
@@ -652,11 +663,11 @@ export class VaultIndexManager {
           const fieldScore =
             4.0 *
               titleHit.factor *
-              bm25Tf(titleHit.count, Math.max(4, note.titleTf.size), 6) +
+              bm25Tf(titleHit.count, Math.max(4, note.titleTokenCount), 6) +
             tagScore +
             2.0 *
               pillarHit.factor *
-              bm25Tf(pillarHit.count, Math.max(10, note.pillarTf.size), 40) +
+              bm25Tf(pillarHit.count, Math.max(10, note.pillarTokenCount), 40) +
             1.0 *
               bodyHit.factor *
               bm25Tf(bodyHit.count, note.bodyTokenCount, avgBodyTokens);
@@ -666,14 +677,10 @@ export class VaultIndexManager {
 
       if (rawScore > 0) {
         if (queryTerms.length >= 2 && normalizedPhrase.length >= 4) {
-          const titleNorm = note.titleLower.replace(/[^a-z0-9]+/g, " ").trim();
-          if (titleNorm.includes(normalizedPhrase)) {
+          if (note.titleNorm.includes(normalizedPhrase)) {
             rawScore += 3.0 * avgQueryIdf;
-          } else {
-            const bodyNorm = note.bodyLower.replace(/[^a-z0-9]+/g, " ").trim();
-            if (bodyNorm.includes(normalizedPhrase)) {
-              rawScore += 1.5 * avgQueryIdf;
-            }
+          } else if (note.bodyNorm.includes(normalizedPhrase)) {
+            rawScore += 1.5 * avgQueryIdf;
           }
         }
 

@@ -4,6 +4,7 @@ import {
   cleanPillarText,
   cleanTagsInput,
   formatLocalDate,
+  normalizeForSearch,
   parseCreatedDateFromNote,
   parseIndexedNote,
   parsePillars,
@@ -14,6 +15,7 @@ import {
   stripObservedFooter,
   tokenizeSearchTerms,
   truncateHead,
+  truncatePillarText,
 } from "../src/core/markdown.js";
 
 describe("markdown helpers", () => {
@@ -151,7 +153,13 @@ created: 2026-12-01
 
     const topLevelFile = join(vaultPath, "projects", "README.md");
     const topIndexed = parseIndexedNote(vaultPath, topLevelFile, raw, 1000, raw.length);
+    expect(topIndexed.scopeDir).toBe("other");
     expect(topIndexed.projectDir).toBeUndefined();
+
+    const topGlobalFile = join(vaultPath, "global", "README.md");
+    const topGlobalIndexed = parseIndexedNote(vaultPath, topGlobalFile, raw, 1000, raw.length);
+    expect(topGlobalIndexed.scopeDir).toBe("other");
+    expect(topGlobalIndexed.categoryDir).toBeUndefined();
 
     const dashedTitleRaw = `---
 title: "Fix --- Race"
@@ -202,5 +210,47 @@ created: 2026-12-01
     });
     expect(overFirst.firstLineExceedsLimit).toBe(true);
     expect(overFirst.content).toBe("");
+  });
+
+  it("preserves multiline code indentation, supports manual pillar headings, and normalizes search text", () => {
+    const manualNote = `---
+title: "Manual Note Formatting"
+tags: [markdown]
+created: 2026-12-10
+---
+
+## Symptom
+\`\`\`inline\`\`\` followed by prose must not open a multiline fence.
+
+## Root Cause
+Joining lines with spaces flattened code blocks.
+
+## Resolution
+- **Fix**: Keep indentation intact:
+  \`\`\`ts
+  function demo() {
+    const ok = true;
+
+    return ok;
+  }
+  \`\`\`
+Pass --flag without dropping ---flag prose.
+---
+
+## Rule
+Always preserve code block newlines.
+`;
+    const pillars = parsePillars(manualNote);
+    expect(pillars.symptom).toBe("```inline``` followed by prose must not open a multiline fence.");
+    expect(pillars.cause).toBe("Joining lines with spaces flattened code blocks.");
+    expect(pillars.fix).toContain("  ```ts\n  function demo() {\n    const ok = true;\n\n    return ok;\n  }\n  ```");
+    expect(pillars.fix).toContain("---flag prose.");
+    expect(pillars.fix).not.toMatch(/\n---$/);
+    expect(pillars.rule).toBe("Always preserve code block newlines.");
+
+    expect(truncatePillarText("Line one\n  Line two\nLine three")).toBe(
+      "Line one Line two Line three",
+    );
+    expect(normalizeForSearch("  Café — Auth/Token!  ")).toBe("cafe auth token");
   });
 });

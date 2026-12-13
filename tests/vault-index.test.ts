@@ -319,4 +319,80 @@ created: 2026-12-07
     expect(res.ok).toBe(true);
     expect(detectSpy).not.toHaveBeenCalled();
   });
+
+  it("excludes out-of-scope files from index, preserves multiline full pillars, and matches diacritic phrases", async () => {
+    const vault = await createTestVault();
+    await writeFile(join(vault, "README.md"), "# Vault Root Readme\n\nIgnored body.", "utf8");
+    await writeFile(join(vault, "projects", "README.md"), "# Projects Readme\n", "utf8");
+    await writeFile(join(vault, "global", "README.md"), "# Global Readme\n", "utf8");
+
+    const codeNotePath = join(
+      vault,
+      "global",
+      "gotchas",
+      "2026-12-12-cafe-auth-snippet.md",
+    );
+    await writeFile(
+      codeNotePath,
+      `---
+title: "Café Auth Snippet"
+tags: [auth, cafe]
+created: 2026-12-12
+scope: "global"
+category: "gotcha"
+---
+
+## Pattern
+- **Symptom**: Token header fails parsing.
+
+## Cause
+- **Root Cause**: Missing trim on bearer token.
+
+## Fix
+- **Resolution**: Parse header cleanly:
+\`\`\`ts
+export function parseBearer(h: string) {
+  return h.trim();
+}
+\`\`\`
+
+## Prevention Rule
+- **Rule**: Trim auth headers before parsing.
+`,
+      "utf8",
+    );
+
+    const manager = new VaultIndexManager(vault);
+    const status = await manager.checkVaultStatus(true);
+    expect(status.noteCount).toBe(4);
+
+    const doctor = await manager.buildVaultDiagnostics("doctor");
+    expect(doctor.ok).toBe(true);
+    if (doctor.ok) {
+      expect(doctor.structured.totalNotes).toBe(4);
+      expect(doctor.structured.doctor?.missingRuleAndFix).toBe(1);
+    }
+
+    const compact = await manager.runRecallSearch({
+      query: "cafe auth",
+      scope: "global",
+    });
+    expect(compact.ok).toBe(true);
+    if (compact.ok) {
+      expect(compact.matches[0]?.title).toBe("Café Auth Snippet");
+      expect(compact.matches[0]?.fix).not.toContain("\n");
+    }
+
+    const full = await manager.runRecallSearch({
+      query: "cafe auth",
+      scope: "global",
+      include_full: true,
+    });
+    expect(full.ok).toBe(true);
+    if (full.ok) {
+      expect(full.matches[0]?.fix).toContain(
+        "export function parseBearer(h: string) {\n  return h.trim();\n}",
+      );
+    }
+  });
 });
