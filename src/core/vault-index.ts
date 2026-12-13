@@ -3,9 +3,10 @@ import {
   access as accessAsync,
   readdir as readdirAsync,
   readFile as readFileAsync,
+  realpath as realpathAsync,
   stat as statAsync,
 } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
@@ -13,6 +14,7 @@ import {
   INDEX_CONCURRENCY,
   KNOWN_PROJECT_ALIASES,
   MAX_NOTE_BYTES,
+  shouldUseBuiltinAliases,
   VAULT_STATUS_CACHE_TTL_MS,
 } from "./config.js";
 import {
@@ -1202,9 +1204,12 @@ export class VaultIndexManager {
         maxBytes: DEFAULT_MAX_BYTES,
         maxLines: DEFAULT_MAX_LINES,
       });
+      const text = truncation.truncated
+        ? `${truncation.content}\n\n[Output truncated at limit.]`
+        : truncation.content;
       return {
         ok: true,
-        text: truncation.content,
+        text,
         truncated: truncation.truncated,
         structured,
       };
@@ -1232,6 +1237,7 @@ export class VaultIndexManager {
         return readable;
       }
 
+      const useBuiltin = shouldUseBuiltinAliases();
       const aliasesMap = await this.projectResolver.loadProjectAliases();
       const aliases = Object.entries(aliasesMap)
         .sort(([a], [b]) => a.localeCompare(b))
@@ -1239,6 +1245,7 @@ export class VaultIndexManager {
           alias,
           target,
           source:
+            useBuiltin &&
             Object.hasOwn(KNOWN_PROJECT_ALIASES, alias) &&
             KNOWN_PROJECT_ALIASES[alias] === target
               ? ("built-in" as const)
@@ -1259,9 +1266,12 @@ export class VaultIndexManager {
         maxBytes: DEFAULT_MAX_BYTES,
         maxLines: DEFAULT_MAX_LINES,
       });
+      const text = truncation.truncated
+        ? `${truncation.content}\n\n[Output truncated at limit.]`
+        : truncation.content;
       return {
         ok: true,
-        text: truncation.content,
+        text,
         truncated: truncation.truncated,
         structured: {
           mode: "aliases",
@@ -1275,5 +1285,125 @@ export class VaultIndexManager {
         error: `Failed to load project aliases: ${error instanceof Error ? error.message : String(error)}`,
       };
     }
+  }
+
+  /**
+   * Read the full raw Markdown contents of a scoped vault note identified by
+   * its vault-relative POSIX path, rejecting traversal, hidden paths, templates, and symlinks outside the vault.
+   */
+  async readRawNote(relPath: string): Promise<
+    | { ok: false; error: string }
+    | { ok: true; relPath: string; content: string }
+  > {
+    const readable = await this.assertVaultReadable();
+    if (!readable.ok) {
+      return readable;
+    }
+
+    let decodedRaw: string;
+    try {
+      decodedRaw = decodeURIComponent(relPath);
+    } catch {
+      return {
+        ok: false,
+        error: `Malformed URI encoding in note resource path: "${relPath}".`,
+      };
+    }
+
+    const decoded = decodedRaw.replace(/\\/g, "/").replace(/^\/+/, "");
+    const segments = decoded.split("/").filter(Boolean);
+    if (
+      segments.length < 3 ||
+      (segments[0] !== "global" && segments[0] !== "projects") ||
+      segments.some((s) => s === "." || s === ".." || s.startsWith("."))
+    ) {
+      return {
+        ok: false,
+        error: `Invalid note resource path: "${relPath}". Expected global/<category>/<note>.md or projects/<project>/<note>.md.`,
+      };
+    }
+
+    const normalizedRel = segments.join("/");
+    if (!normalizedRel.endsWith(".md")) {
+      return {
+        ok: false,
+        error: `Note resource must reference a Markdown (.md) file: "${normalizedRel}".`,
+      };
+    }
+
+    const targetPath = resolve(this.vaultPath, ...segments);
+    const relFromVault = relative(this.vaultPath, targetPath);
+    if (
+      !relFromVault ||
+      relFromVault.startsWith("..") ||
+      isAbsolute(relFromVault) ||
+      isTemplatePath(this.vaultPath, targetPath)
+    ) {
+      return {
+        ok: false,
+        error: `Note path is outside allowed vault scope: "${normalizedRel}".`,
+      };
+    }
+
+    try {
+      const [vaultReal, targetReal] = await Promise.all([
+        realpathAsync(this.vaultPath),
+        realpathAsync(targetPath),
+      ]);
+      const realRel = relative(vaultReal, targetReal);
+      const realSegments = realRel.split(/[\\/]/).filter(Boolean);
+      if (
+        !realRel ||
+        realRel.startsWith("..") ||
+        isAbsolute(realRel) ||
+        realSegments.length < 3 ||
+        (realSegments[0] !== "global" && realSegments[0] !== "projects") ||
+        realSegments.some((s) => s === "." || s === ".." || s.startsWith(".")) ||
+        isTemplatePath(vaultReal, targetReal)
+      ) {
+        return {
+          ok: false,
+          error: `Refusing to read note outside allowed vault scope: "${normalizedRel}".`,
+        };
+      }
+
+      const st = await statAsync(targetReal);
+      if (!st.isFile()) {
+        return { ok: false, error: `Note path is not a file: "${normalizedRel}".` };
+      }
+      if (st.size > MAX_NOTE_BYTES) {
+        return {
+          ok: false,
+          error: `Note exceeds MAX_NOTE_BYTES (${MAX_NOTE_BYTES}): "${normalizedRel}".`,
+        };
+      }
+
+      const content = await readFileAsync(targetReal, "utf8");
+      return { ok: true, relPath: normalizedRel, content };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      return {
+        ok: false,
+        error:
+          code === "ENOENT"
+            ? `Memory note not found: "${normalizedRel}".`
+            : `Failed to read memory note "${normalizedRel}": ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  /** Return up to `limit` matching vault-relative note paths for URI template autocomplete. */
+  async completeNoteRelPaths(prefix: string, limit = 25): Promise<string[]> {
+    const idx = await this.ensureVaultIndex(false);
+    const needle = prefix.trim().toLowerCase();
+    const matches: string[] = [];
+    for (const note of idx.notes.values()) {
+      const posixRel = note.relPath.replace(/\\/g, "/");
+      if (!needle || posixRel.toLowerCase().includes(needle)) {
+        matches.push(posixRel);
+      }
+    }
+    matches.sort();
+    return matches.slice(0, limit);
   }
 }

@@ -278,6 +278,75 @@ describe("mcp server & stdio entrypoint", () => {
       };
       expect(projStruct.resolvedProject).toBe("orders-api");
       expect(projStruct.totalProjects).toBe(1);
+
+      const resourcesList = await client.listResources();
+      expect(resourcesList.resources.map((r) => r.uri).sort()).toEqual([
+        "obsidian://aliases",
+        "obsidian://inventory",
+      ]);
+
+      const templatesList = await client.listResourceTemplates();
+      expect(
+        templatesList.resourceTemplates.map((t) => t.uriTemplate),
+      ).toContain("obsidian://note/{+relPath}");
+
+      const invResource = await client.readResource({
+        uri: "obsidian://inventory",
+      });
+      const invFirst = invResource.contents[0];
+      expect(invFirst && "text" in invFirst ? invFirst.text : "").toContain(
+        '"totalNotes": 1',
+      );
+
+      const aliasResource = await client.readResource({
+        uri: "obsidian://aliases",
+      });
+      const aliasFirst = aliasResource.contents[0];
+      expect(aliasFirst && "text" in aliasFirst ? aliasFirst.text : "").toContain(
+        '"mode": "aliases"',
+      );
+
+      const recallMatches = compactStruct as unknown as {
+        matches: Array<{ path: string }>;
+      };
+      const firstPath = recallMatches.matches[0]?.path ?? "";
+      const relPart = firstPath.slice(vault.length + 1).replace(/\\/g, "/");
+      const noteResource = await client.readResource({
+        uri: `obsidian://note/${relPart}`,
+      });
+      const noteFirst = noteResource.contents[0];
+      expect(noteFirst && "text" in noteFirst ? noteFirst.text : "").toContain(
+        "Idempotency Key Conflict",
+      );
+
+      await expect(
+        client.readResource({ uri: "obsidian://note/../outside.md" }),
+      ).rejects.toThrow();
+
+      const promptsList = await client.listPrompts();
+      expect(promptsList.prompts.map((p) => p.name).sort()).toEqual([
+        "obsidian-doctor",
+        "obsidian-inventory",
+        "obsidian-observe",
+        "obsidian-recall",
+      ]);
+
+      const recallPrompt = await client.getPrompt({
+        name: "obsidian-recall",
+        arguments: { query: "idempotency", scope: "project" },
+      });
+      const promptMsg = recallPrompt.messages[0]?.content;
+      expect(
+        promptMsg && promptMsg.type === "text" ? promptMsg.text : "",
+      ).toContain('query="idempotency"');
+
+      const doctorPrompt = await client.getPrompt({
+        name: "obsidian-doctor",
+      });
+      const docMsg = doctorPrompt.messages[0]?.content;
+      expect(docMsg && docMsg.type === "text" ? docMsg.text : "").toContain(
+        'mode="doctor"',
+      );
     } finally {
       await client.close();
       await server.close();
@@ -473,6 +542,27 @@ describe("mcp server & stdio entrypoint", () => {
       expect(aliasExistingText).not.toContain(
         "NEW project directory will be created",
       );
+
+      // Coexisting substring-matching hub still includes the auto-routed alias target
+      await client.callTool({
+        name: "obsidian_observe",
+        arguments: {
+          title: "BV Tools Seed",
+          pattern: "P",
+          cause: "C",
+          fix: "F",
+          prevention_rule: "R",
+          project: "bv-tools",
+        },
+      });
+      const coexistingRes = await client.callTool({
+        name: "obsidian_projects",
+        arguments: { query: "bv" },
+      });
+      const coexistingText = firstText(coexistingRes);
+      expect(coexistingText).toContain("veda");
+      expect(coexistingText).toContain("[Default auto-route match]");
+      expect(coexistingText).toContain("bv-tools");
 
       // Inventory respects explicit project when cwd is omitted
       const invWithProject = await client.callTool({

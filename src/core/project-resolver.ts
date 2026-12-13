@@ -11,6 +11,7 @@ import {
   GENERIC_PROJECT_TOKENS,
   KNOWN_PROJECT_ALIASES,
   PI_AGENT_DIR,
+  shouldUseBuiltinAliases,
   VAULT_STATUS_CACHE_TTL_MS,
 } from "./config.js";
 import type { ProjectInfo, ProjectResolution } from "./types.js";
@@ -110,10 +111,14 @@ export function resolveProjectName(
       ? sanitizeProjectName(rawAliasTarget)
       : undefined;
   if (aliasTarget) {
+    const existingAliasMatch = existingList.find(
+      (p) => p.toLowerCase() === aliasTarget.toLowerCase(),
+    );
+    const resolvedAlias = existingAliasMatch ?? aliasTarget;
     return {
-      resolved: aliasTarget,
-      autoRouted: lower !== aliasTarget.toLowerCase(),
-      isNew: !existingList.includes(aliasTarget),
+      resolved: resolvedAlias,
+      autoRouted: lower !== resolvedAlias.toLowerCase(),
+      isNew: existingAliasMatch === undefined,
       original: input,
     };
   }
@@ -240,6 +245,7 @@ export class ProjectResolver {
   private cachedAliases: {
     checkedAt: number;
     mtimeMs: number;
+    useBuiltin: boolean;
     value: Record<string, string>;
   } | null = null;
   private readonly detectedProjectCache = new Map<
@@ -257,28 +263,36 @@ export class ProjectResolver {
     this.detectedProjectCache.clear();
   }
 
-  /** Load built-in aliases merged with `<vaultPath>/.aliases.json` (TTL and mtime cached). */
+  /** Load built-in aliases (unless disabled) merged with `<vaultPath>/.aliases.json` (TTL and mtime cached). */
   async loadProjectAliases(): Promise<Record<string, string>> {
     const aliasesFile = join(this.vaultPath, ".aliases.json");
     const now = Date.now();
+    const useBuiltin = shouldUseBuiltinAliases();
 
     if (
       this.cachedAliases &&
+      this.cachedAliases.useBuiltin === useBuiltin &&
       now - this.cachedAliases.checkedAt < VAULT_STATUS_CACHE_TTL_MS
     ) {
       return this.cachedAliases.value;
     }
 
     const merged = Object.create(null) as Record<string, string>;
-    for (const [k, v] of Object.entries(KNOWN_PROJECT_ALIASES)) {
-      merged[k] = v;
+    if (useBuiltin) {
+      for (const [k, v] of Object.entries(KNOWN_PROJECT_ALIASES)) {
+        merged[k] = v;
+      }
     }
 
     let mtimeMs = 0;
     try {
       const st = await statAsync(aliasesFile);
       mtimeMs = st.mtimeMs;
-      if (this.cachedAliases && this.cachedAliases.mtimeMs === mtimeMs) {
+      if (
+        this.cachedAliases &&
+        this.cachedAliases.useBuiltin === useBuiltin &&
+        this.cachedAliases.mtimeMs === mtimeMs
+      ) {
         this.cachedAliases.checkedAt = now;
         return this.cachedAliases.value;
       }
@@ -301,10 +315,10 @@ export class ProjectResolver {
         }
       }
     } catch {
-      // Fallback cleanly to built-in aliases on missing or malformed .aliases.json
+      // Fallback cleanly on missing or malformed .aliases.json
     }
 
-    this.cachedAliases = { checkedAt: now, mtimeMs, value: merged };
+    this.cachedAliases = { checkedAt: now, mtimeMs, useBuiltin, value: merged };
     return merged;
   }
 
@@ -364,7 +378,7 @@ export class ProjectResolver {
           if (repoRoot) {
             detected = isPiAgentPath(repoRoot)
               ? "pi-agent"
-              : basename(repoRoot);
+              : basename(repoRoot) || "default-project";
           }
         }
       } catch {

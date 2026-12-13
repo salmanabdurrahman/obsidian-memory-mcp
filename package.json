@@ -8,6 +8,37 @@
   "engines": {
     "node": ">=20.0.0"
   },
+  "main": "./dist/server.js",
+  "exports": {
+    ".": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
+    "./core/config": {
+      "types": "./dist/core/config.d.ts",
+      "default": "./dist/core/config.js"
+    },
+    "./core/markdown": {
+      "types": "./dist/core/markdown.d.ts",
+      "default": "./dist/core/markdown.js"
+    },
+    "./core/note-writer": {
+      "types": "./dist/core/note-writer.d.ts",
+      "default": "./dist/core/note-writer.js"
+    },
+    "./core/project-resolver": {
+      "types": "./dist/core/project-resolver.d.ts",
+      "default": "./dist/core/project-resolver.js"
+    },
+    "./core/types": {
+      "types": "./dist/core/types.d.ts",
+      "default": "./dist/core/types.js"
+    },
+    "./core/vault-index": {
+      "types": "./dist/core/vault-index.d.ts",
+      "default": "./dist/core/vault-index.js"
+    }
+  },
   "bin": {
     "obsidian-memory-mcp": "./dist/index.js"
   },

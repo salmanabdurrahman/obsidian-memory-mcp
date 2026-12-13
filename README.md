@@ -9,6 +9,7 @@ Designed to share a single centralized Obsidian vault (`~/Documents/Obsidian Vau
 - **Structured 4-Pillar Notes (`obsidian_observe`)**: Captures non-empty `Pattern`, `Cause`, `Fix`, and `Prevention Rule` in standardized Markdown with lowercase-normalized tags, optional lifecycle `status` (`active`, `superseded`, `deprecated`, `archived`), preserved custom frontmatter on `overwrite`, atomic writes, collision suffixes, live project directory checks for concurrent agents, and near-duplicate detection.
 - **Ranked Local Recall (`obsidian_recall`)**: Fast in-memory BM25 + coordination ranking across scoped `global/<category>/` and `projects/<project>/` notes (titles, tags, pillars, and body) with diacritic-folded normalization, preserved multiline pillars in `include_full` mode, project affinity boost, status decay, and `inventory` / `recent` / `stats` / `doctor` (with offending paths) / `aliases` inspection modes.
 - **Anti-Fragmentation Project Resolution (`obsidian_projects`)**: Worktree-aware Git root resolution (`git rev-parse --git-common-dir`), built-in and `.aliases.json` alias routing, and token-boundary matching to keep project notes consolidated.
+- **MCP Resources & Prompts**: Exposes read-only resources (`obsidian://inventory`, `obsidian://aliases`, and `obsidian://note/{+relPath}` with path/symlink confinement) alongside reusable prompts (`obsidian-recall`, `obsidian-inventory`, `obsidian-doctor`, `obsidian-observe`) across MCP clients.
 
 ## Requirements
 
@@ -26,7 +27,7 @@ npm run check
 
 ## Configuration
 
-The vault directory defaults to `~/Documents/Obsidian Vault/Agent-Memory` and can be overridden with the `OBSIDIAN_MEMORY_VAULT_PATH` environment variable or `--vault <path>`.
+The vault directory defaults to `~/Documents/Obsidian Vault/Agent-Memory` and can be overridden with the `OBSIDIAN_MEMORY_VAULT_PATH` environment variable or `--vault <path>`. Set `OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES=1` to disable built-in project aliases and rely exclusively on `<vault>/.aliases.json`.
 
 CLI options:
 
@@ -51,12 +52,14 @@ Example stdio client entry (`mcp_config.json`):
 
 Pass `cwd` (active workspace path) or `project` in `obsidian_recall` and `obsidian_observe` tool calls so Git repository and worktree detection resolves the right hub regardless of the MCP process working directory. When `cwd` and `project` are omitted, the server falls back to MCP Roots (`roots/list`) if advertised by the client and guards project-scoped writes against falling back to `/` or `$HOME`.
 
+The package also exports `createMemoryServer` (`obsidian-memory-mcp`) and core modules (`obsidian-memory-mcp/core/*`) for programmatic embedding.
+
 ## Project Layout
 
 ```txt
 src/
 ├── index.ts                 # CLI flags and stdio MCP transport entrypoint
-├── server.ts                # McpServer setup, instructions, and tool registrations
+├── server.ts                # McpServer setup, instructions, roots, tools, resources, and prompts
 └── core/
     ├── config.ts            # Vault path resolution, limits, stopwords, and alias defaults
     ├── types.ts             # Shared domain interfaces for notes, search, and diagnostics

@@ -9,16 +9,25 @@ import {
   PI_AGENT_DIR,
   resolveVaultPath,
   SEARCH_STOPWORDS,
+  shouldUseBuiltinAliases,
 } from "../src/core/config.js";
 
 describe("core config", () => {
   const originalVaultEnv = process.env.OBSIDIAN_MEMORY_VAULT_PATH;
+  const originalDisableAliasesEnv =
+    process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES;
 
   afterEach(() => {
     if (originalVaultEnv === undefined) {
       delete process.env.OBSIDIAN_MEMORY_VAULT_PATH;
     } else {
       process.env.OBSIDIAN_MEMORY_VAULT_PATH = originalVaultEnv;
+    }
+    if (originalDisableAliasesEnv === undefined) {
+      delete process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES;
+    } else {
+      process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES =
+        originalDisableAliasesEnv;
     }
   });
 
@@ -55,5 +64,16 @@ describe("core config", () => {
     expect(GENERIC_PROJECT_TOKENS.has("api")).toBe(true);
     expect(SEARCH_STOPWORDS.has("the")).toBe(true);
     expect(SEARCH_STOPWORDS.has("dengan")).toBe(true);
+  });
+
+  it("toggles built-in aliases via OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES", () => {
+    delete process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES;
+    expect(shouldUseBuiltinAliases()).toBe(true);
+    process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES = "1";
+    expect(shouldUseBuiltinAliases()).toBe(false);
+    process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES = "TRUE";
+    expect(shouldUseBuiltinAliases()).toBe(false);
+    process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES = "false";
+    expect(shouldUseBuiltinAliases()).toBe(true);
   });
 });

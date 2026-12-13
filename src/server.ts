@@ -1,4 +1,7 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import {
+  McpServer,
+  ResourceTemplate,
+} from "@modelcontextprotocol/sdk/server/mcp.js";
 import { RootsListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { stat as statAsync } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -113,6 +116,7 @@ export function createMemoryServer(
 
   let cachedRootCwd: string | null | undefined;
   let rootsGeneration = 0;
+  let pendingRootsLookup: Promise<void> | null = null;
   server.server.setNotificationHandler(
     RootsListChangedNotificationSchema,
     () => {
@@ -125,6 +129,56 @@ export function createMemoryServer(
     const resolved = resolve(dir);
     if (isPiAgentPath(resolved)) return false;
     return parse(resolved).root === resolved || resolved === resolve(homedir());
+  };
+
+  const fetchMcpRootCwd = async (): Promise<string | null> => {
+    while (
+      cachedRootCwd === undefined &&
+      server.server.getClientCapabilities()?.roots
+    ) {
+      if (pendingRootsLookup) {
+        await pendingRootsLookup;
+        continue;
+      }
+      const startGen = rootsGeneration;
+      let lookupFailed = false;
+      const lookupPromise = (async () => {
+        try {
+          const { roots } = await server.server.listRoots(undefined, {
+            timeout: 1_000,
+          });
+          let resolvedRoot: string | null = null;
+          for (const root of roots) {
+            if (!root.uri.startsWith("file://")) continue;
+            try {
+              const fsPath = fileURLToPath(root.uri);
+              const st = await statAsync(fsPath);
+              if (st.isDirectory()) {
+                resolvedRoot = fsPath;
+                break;
+              }
+            } catch {
+              // Ignore unreachable root URI
+            }
+          }
+          if (rootsGeneration === startGen) {
+            cachedRootCwd = resolvedRoot;
+          }
+        } catch {
+          lookupFailed = true;
+        }
+      })().finally(() => {
+        if (pendingRootsLookup === lookupPromise) {
+          pendingRootsLookup = null;
+        }
+      });
+      pendingRootsLookup = lookupPromise;
+      await lookupPromise;
+      if (lookupFailed && rootsGeneration === startGen) {
+        return null;
+      }
+    }
+    return cachedRootCwd ?? null;
   };
 
   const resolveActiveCwd = async (
@@ -142,40 +196,13 @@ export function createMemoryServer(
     if (explicitProject?.trim()) {
       return { cwd: defaultCwd, source: "default", unsafeDefault: false };
     }
-    if (
-      cachedRootCwd === undefined &&
-      server.server.getClientCapabilities()?.roots
-    ) {
-      const startGen = rootsGeneration;
-      try {
-        const { roots } = await server.server.listRoots(undefined, {
-          timeout: 1_000,
-        });
-        let resolvedRoot: string | null = null;
-        for (const root of roots) {
-          if (!root.uri.startsWith("file://")) continue;
-          try {
-            const fsPath = fileURLToPath(root.uri);
-            const st = await statAsync(fsPath);
-            if (st.isDirectory()) {
-              resolvedRoot = fsPath;
-              break;
-            }
-          } catch {
-            // Ignore unreachable root URI
-          }
-        }
-        if (rootsGeneration === startGen) {
-          cachedRootCwd = resolvedRoot;
-        }
-      } catch {
-        if (rootsGeneration === startGen) {
-          cachedRootCwd = null;
-        }
-      }
-    }
-    if (cachedRootCwd) {
-      return { cwd: cachedRootCwd, source: "roots", unsafeDefault: false };
+    const mcpRoot = await fetchMcpRootCwd();
+    if (mcpRoot) {
+      return {
+        cwd: mcpRoot,
+        source: "roots",
+        unsafeDefault: isUnsafeFallbackCwd(mcpRoot),
+      };
     }
     return {
       cwd: defaultCwd,
@@ -668,25 +695,28 @@ export function createMemoryServer(
               : `Notice: Query '${query}' auto-routes to existing project '${resolution.resolved}'.\n\n`;
           }
 
-          let effectiveMatched = matched;
-          if (matched.length > 0) {
+          let effectiveMatched = matched.slice();
+          if (resolution.autoRouted && !resolution.isNew) {
+            const resolvedEntry = projects.find(
+              (p) => p.name === resolution.resolved,
+            );
+            if (
+              resolvedEntry &&
+              !effectiveMatched.some((m) => m.name === resolvedEntry.name)
+            ) {
+              effectiveMatched = [resolvedEntry, ...effectiveMatched];
+            }
+          }
+
+          if (effectiveMatched.length > 0) {
             rawText +=
-              `Matching project directories in Obsidian Vault (${matched.length}):\n` +
-              matched
+              `Matching project directories in Obsidian Vault (${effectiveMatched.length}):\n` +
+              effectiveMatched
                 .map(
                   (m) =>
                     `- **${m.name}** (${m.count} note${m.count === 1 ? "" : "s"})${m.name === resolution.resolved ? " [Default auto-route match]" : ""}`,
                 )
                 .join("\n");
-          } else if (resolution.autoRouted && !resolution.isNew) {
-            const resolvedEntry = projects.find(
-              (p) => p.name === resolution.resolved,
-            );
-            effectiveMatched = resolvedEntry ? [resolvedEntry] : [];
-            const countLabel = resolvedEntry
-              ? `${resolvedEntry.count} note${resolvedEntry.count === 1 ? "" : "s"}`
-              : "0 notes";
-            rawText += `Resolved existing project hub in Obsidian Vault:\n- **${resolution.resolved}** (${countLabel}) [Default auto-route match]`;
           } else {
             rawText +=
               `No existing project matches '${query}'. If you proceed with this name, a NEW project directory will be created.\n\n` +
@@ -759,6 +789,219 @@ export function createMemoryServer(
         };
       }
     },
+  );
+
+  // 4. MCP Resources
+  server.registerResource(
+    "obsidian-inventory",
+    "obsidian://inventory",
+    {
+      title: "Obsidian Vault Inventory",
+      description:
+        "JSON summary of vault note counts, global categories, project hubs, and newest notes.",
+      mimeType: "application/json",
+    },
+    async (uri) => {
+      const workspace = await resolveActiveCwd();
+      const report = await indexManager.buildVaultReport(
+        "inventory",
+        workspace.cwd,
+        10,
+      );
+      if (!report.ok) {
+        throw new Error(report.error);
+      }
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: JSON.stringify(report.structured.inventory, null, 2),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerResource(
+    "obsidian-aliases",
+    "obsidian://aliases",
+    {
+      title: "Obsidian Project Aliases",
+      description:
+        "JSON table of active built-in and .aliases.json project routing mappings.",
+      mimeType: "application/json",
+    },
+    async (uri) => {
+      const aliasReport = await indexManager.buildAliasesReport();
+      if (!aliasReport.ok) {
+        throw new Error(aliasReport.error);
+      }
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: JSON.stringify(aliasReport.structured, null, 2),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerResource(
+    "obsidian-note",
+    new ResourceTemplate("obsidian://note/{+relPath}", {
+      list: undefined,
+      complete: {
+        relPath: (value) => indexManager.completeNoteRelPaths(value),
+      },
+    }),
+    {
+      title: "Obsidian Memory Note",
+      description:
+        "Full raw Markdown content of a scoped memory note (global/<category>/<file>.md or projects/<project>/<file>.md).",
+      mimeType: "text/markdown",
+    },
+    async (uri, variables) => {
+      const rawVar = variables.relPath;
+      const relPath = Array.isArray(rawVar) ? rawVar.join("/") : (rawVar ?? "");
+      const res = await indexManager.readRawNote(relPath);
+      if (!res.ok) {
+        throw new Error(res.error);
+      }
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "text/markdown",
+            text: res.content,
+          },
+        ],
+      };
+    },
+  );
+
+  // 5. MCP Prompts
+  server.registerPrompt(
+    "obsidian-recall",
+    {
+      title: "Obsidian Recall",
+      description:
+        "Recall relevant 4-pillar memory notes before implementing, debugging, or making architectural assumptions.",
+      argsSchema: {
+        query: z
+          .string()
+          .trim()
+          .min(1)
+          .describe("2-4 technical keywords to search in Obsidian memory"),
+        scope: z
+          .enum(["all", "project", "global"])
+          .optional()
+          .describe("Optional search scope (defaults to all)"),
+      },
+    },
+    ({ query, scope }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              `Call obsidian_recall with query="${query}"${scope ? `, scope="${scope}"` : ""}, and the active workspace cwd.`,
+              "If 0 matches are returned, retry once with broader technical synonyms (scope='all'), then call obsidian_recall(mode='inventory') before concluding no memory exists.",
+              "Summarize applicable Prevention Rules, Fixes, and Symptoms, and read the full obsidian://note/<relPath> resource if deeper context is needed.",
+            ].join(" "),
+          },
+        },
+      ],
+    }),
+  );
+
+  server.registerPrompt(
+    "obsidian-inventory",
+    {
+      title: "Obsidian Inventory",
+      description:
+        "Inspect vault inventory, newest notes, stats, or project alias mappings.",
+      argsSchema: {
+        mode: z
+          .enum(["inventory", "recent", "stats", "aliases"])
+          .optional()
+          .describe("Report mode (defaults to inventory)"),
+      },
+    },
+    ({ mode }) => {
+      const chosen = mode ?? "inventory";
+      return {
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text: `Call obsidian_recall(mode="${chosen}") with the active workspace cwd and summarize the vault state clearly.`,
+            },
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerPrompt(
+    "obsidian-doctor",
+    {
+      title: "Obsidian Vault Doctor",
+      description:
+        "Audit vault note health (duplicates, missing pillars, legacy footers, mixed-case tags, single-note hubs) and propose fixes.",
+    },
+    () => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: "Call obsidian_recall(mode=\"doctor\") to inspect vault health, inspect any flagged notes via obsidian://note/<relPath> or include_full=true, and recommend or apply targeted cleanup using obsidian_observe(overwrite=true).",
+          },
+        },
+      ],
+    }),
+  );
+
+  server.registerPrompt(
+    "obsidian-observe",
+    {
+      title: "Obsidian Observe",
+      description:
+        "Capture a durable 4-pillar technical lesson mid-task after checking for existing notes to refine.",
+      argsSchema: {
+        topic: z
+          .string()
+          .trim()
+          .min(1)
+          .describe("Bug fix, gotcha, or preference to capture"),
+        scope: z
+          .enum(["project", "global"])
+          .optional()
+          .describe("Target memory scope"),
+      },
+    },
+    ({ topic, scope }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              `Before saving "${topic}", call obsidian_recall(query="${topic}") with the active workspace cwd to check if a matching note already exists.`,
+              scope === "project"
+                ? "If needed, call obsidian_projects() to reuse an existing project hub."
+                : "Classify scope='global' (gotcha|preference|security) for universal tool/runtime/workflow lessons or scope='project' for repo-specific findings.",
+              "Then call obsidian_observe in clear technical English using the 4-pillar format (Pattern, Cause, Fix, Prevention Rule), passing overwrite=true when refining an existing note.",
+            ].join(" "),
+          },
+        },
+      ],
+    }),
   );
 
   return { server, indexManager, noteWriter, vaultPath };

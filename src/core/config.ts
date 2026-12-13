@@ -165,3 +165,12 @@ export function resolveVaultPath(override?: string): string {
     DEFAULT_VAULT_PATH;
   return resolve(expandHomePath(candidate));
 }
+
+/**
+ * Return false when `OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES` is set to `"1"` or `"true"`,
+ * allowing callers to rely solely on vault `.aliases.json` mappings.
+ */
+export function shouldUseBuiltinAliases(): boolean {
+  const raw = process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES?.trim().toLowerCase();
+  return raw !== "1" && raw !== "true";
+}

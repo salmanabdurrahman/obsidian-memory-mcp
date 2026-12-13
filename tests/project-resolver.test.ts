@@ -16,8 +16,16 @@ const execFileAsync = promisify(execFile);
 
 describe("project-resolver", () => {
   const tempDirs: string[] = [];
+  const originalDisableAliasesEnv =
+    process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES;
 
   afterEach(async () => {
+    if (originalDisableAliasesEnv === undefined) {
+      delete process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES;
+    } else {
+      process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES =
+        originalDisableAliasesEnv;
+    }
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
       if (dir) await rm(dir, { recursive: true, force: true });
@@ -134,6 +142,16 @@ describe("project-resolver", () => {
     resolver.clearCaches();
     const fallbackAliases = await resolver.loadProjectAliases();
     expect(fallbackAliases.agent).toBe("pi-agent");
+
+    await writeFile(
+      join(vault, ".aliases.json"),
+      JSON.stringify({ custom: "custom-hub" }),
+      "utf8",
+    );
+    process.env.OBSIDIAN_MEMORY_DISABLE_BUILTIN_ALIASES = "1";
+    const customOnly = await resolver.loadProjectAliases();
+    expect(customOnly.agent).toBeUndefined();
+    expect(customOnly.custom).toBe("custom-hub");
   });
 
   it("detects Pi agent path, plain directories, git repos, and git worktrees", async () => {

@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -469,5 +469,49 @@ export function parseBearer(h: string) {
         ),
       ).toBe(true);
     }
+
+    const rawNote = await manager.readRawNote(
+      "global/gotchas/2026-12-12-cafe-auth-snippet.md",
+    );
+    expect(rawNote.ok).toBe(true);
+    if (rawNote.ok) {
+      expect(rawNote.content).toContain("export function parseBearer");
+    }
+
+    expect((await manager.readRawNote("../outside.md")).ok).toBe(false);
+    expect((await manager.readRawNote("global/gotchas/100%ZZ.md")).ok).toBe(
+      false,
+    );
+    expect((await manager.readRawNote("templates/4-pillar-lesson.md")).ok).toBe(
+      false,
+    );
+    expect((await manager.readRawNote("global/.hidden.md")).ok).toBe(false);
+    expect((await manager.readRawNote("global/gotchas/notes.txt")).ok).toBe(false);
+
+    await symlink(
+      join(vault, "templates", "4-pillar-lesson.md"),
+      join(vault, "global", "gotchas", "2026-12-13-template-link.md"),
+    );
+    expect(
+      (await manager.readRawNote("global/gotchas/2026-12-13-template-link.md"))
+        .ok,
+    ).toBe(false);
+
+    const outsideSecret = join(tmpdir(), `outside-secret-${Date.now()}.md`);
+    tempDirs.push(outsideSecret);
+    await writeFile(outsideSecret, "secret", "utf8");
+    await symlink(
+      outsideSecret,
+      join(vault, "global", "gotchas", "2026-12-13-symlink-escape.md"),
+    );
+    const symlinkRes = await manager.readRawNote(
+      "global/gotchas/2026-12-13-symlink-escape.md",
+    );
+    expect(symlinkRes.ok).toBe(false);
+
+    const completed = await manager.completeNoteRelPaths("cafe-auth");
+    expect(completed).toEqual([
+      "global/gotchas/2026-12-12-cafe-auth-snippet.md",
+    ]);
   });
 });
