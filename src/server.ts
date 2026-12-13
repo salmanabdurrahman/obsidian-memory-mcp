@@ -1,4 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { RootsListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
+import { stat as statAsync } from "node:fs/promises";
+import { homedir } from "node:os";
+import { parse, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
   DEFAULT_MAX_BYTES,
@@ -7,7 +12,11 @@ import {
 } from "./core/config.js";
 import { truncateHead } from "./core/markdown.js";
 import { NoteWriter } from "./core/note-writer.js";
-import { resolveProjectName, searchProjects } from "./core/project-resolver.js";
+import {
+  isPiAgentPath,
+  resolveProjectName,
+  searchProjects,
+} from "./core/project-resolver.js";
 import { VaultIndexManager } from "./core/vault-index.js";
 
 /** Configuration options for creating an Obsidian memory MCP server instance. */
@@ -54,11 +63,30 @@ const recentNoteSchema = z.object({
   created: z.string().nullable(),
 });
 
+const noteStatusSchema = z.enum([
+  "active",
+  "superseded",
+  "deprecated",
+  "archived",
+]);
+
+const duplicateTitleGroupSchema = z.object({
+  title: z.string(),
+  files: z.array(z.string()),
+});
+
+const aliasEntrySchema = z.object({
+  alias: z.string(),
+  target: z.string(),
+  source: z.enum(["built-in", "custom"]),
+});
+
 const SERVER_INSTRUCTIONS = [
-  "Use obsidian_recall as a fast local read before assuming on unfamiliar code, recurring errors, or past decisions.",
-  "Always pass cwd (the active workspace directory) or project when invoking obsidian_recall and obsidian_observe so Git repository and worktree detection resolves the right hub.",
-  "Call obsidian_recall for the topic before obsidian_observe, and pass overwrite=true when refining an existing note instead of creating duplicates.",
-  "Capture non-trivial gotchas, bug root causes, and persistent user preferences mid-task via obsidian_observe using the 4-pillar format in clear technical English.",
+  "obsidian_recall is a cheap local index read (<10 ms, no network). Call it before assuming—especially when starting work in a repo, touching unread code/config, debugging errors or flaky tests, choosing libraries/APIs/architecture, handling past-work references, or after user corrections.",
+  "Query with 2-4 technical keywords (scope='all' default). If 0 matches occur, retry once with broader synonyms or scope='all', then call obsidian_recall(mode='inventory') before concluding no memory exists.",
+  "Always pass cwd (active workspace path) or project on obsidian_recall and obsidian_observe so Git repository and worktree detection resolves the right hub (MCP Roots are used as fallback when supported).",
+  "Route universal tool, runtime, OS, or workflow learnings to scope='global' (category='gotcha'|'preference'|'security'); route repo-specific architecture and schemas to scope='project'.",
+  "Before obsidian_observe, recall the topic and pass overwrite=true to refine an existing note (or status='superseded' to retire an outdated one) instead of creating duplicates. Capture durable insights mid-task in clear technical English using the 4-pillar format.",
 ].join(" ");
 
 /**
@@ -82,6 +110,79 @@ export function createMemoryServer(
       instructions: SERVER_INSTRUCTIONS,
     },
   );
+
+  let cachedRootCwd: string | null | undefined;
+  let rootsGeneration = 0;
+  server.server.setNotificationHandler(
+    RootsListChangedNotificationSchema,
+    () => {
+      rootsGeneration += 1;
+      cachedRootCwd = undefined;
+    },
+  );
+
+  const isUnsafeFallbackCwd = (dir: string): boolean => {
+    const resolved = resolve(dir);
+    if (isPiAgentPath(resolved)) return false;
+    return parse(resolved).root === resolved || resolved === resolve(homedir());
+  };
+
+  const resolveActiveCwd = async (
+    explicitCwd?: string,
+    explicitProject?: string,
+  ): Promise<{
+    cwd: string;
+    source: "explicit" | "roots" | "default";
+    unsafeDefault: boolean;
+  }> => {
+    const trimmedCwd = explicitCwd?.trim();
+    if (trimmedCwd) {
+      return { cwd: trimmedCwd, source: "explicit", unsafeDefault: false };
+    }
+    if (explicitProject?.trim()) {
+      return { cwd: defaultCwd, source: "default", unsafeDefault: false };
+    }
+    if (
+      cachedRootCwd === undefined &&
+      server.server.getClientCapabilities()?.roots
+    ) {
+      const startGen = rootsGeneration;
+      try {
+        const { roots } = await server.server.listRoots(undefined, {
+          timeout: 1_000,
+        });
+        let resolvedRoot: string | null = null;
+        for (const root of roots) {
+          if (!root.uri.startsWith("file://")) continue;
+          try {
+            const fsPath = fileURLToPath(root.uri);
+            const st = await statAsync(fsPath);
+            if (st.isDirectory()) {
+              resolvedRoot = fsPath;
+              break;
+            }
+          } catch {
+            // Ignore unreachable root URI
+          }
+        }
+        if (rootsGeneration === startGen) {
+          cachedRootCwd = resolvedRoot;
+        }
+      } catch {
+        if (rootsGeneration === startGen) {
+          cachedRootCwd = null;
+        }
+      }
+    }
+    if (cachedRootCwd) {
+      return { cwd: cachedRootCwd, source: "roots", unsafeDefault: false };
+    }
+    return {
+      cwd: defaultCwd,
+      source: "default",
+      unsafeDefault: isUnsafeFallbackCwd(defaultCwd),
+    };
+  };
 
   // 1. Tool: obsidian_observe
   server.registerTool(
@@ -166,6 +267,11 @@ export function createMemoryServer(
           .describe(
             "If true, overwrites an existing note with the same title/slug instead of creating a versioned -1.md copy. Default: false.",
           ),
+        status: noteStatusSchema
+          .optional()
+          .describe(
+            "Optional lifecycle status ('active', 'superseded', 'deprecated', 'archived'). Preserved on overwrite when omitted.",
+          ),
       }),
       outputSchema: z.object({
         path: z.string(),
@@ -177,11 +283,35 @@ export function createMemoryServer(
         isNewProject: z.boolean(),
         notices: z.array(z.string()),
         status: z.enum(["saved", "updated"]),
+        noteStatus: noteStatusSchema.optional(),
       }),
     },
     async (params) => {
       try {
-        const result = await noteWriter.observeNote(params, defaultCwd);
+        const scope = params.scope ?? "project";
+        const workspace =
+          scope === "project"
+            ? await resolveActiveCwd(params.cwd, params.project)
+            : {
+                cwd: params.cwd?.trim() || defaultCwd,
+                source: "default" as const,
+                unsafeDefault: false,
+              };
+        if (scope === "project" && workspace.unsafeDefault) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Refusing to infer a project hub from server working directory '${workspace.cwd}'. Pass 'cwd' (active workspace path), 'project', or scope='global'.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+        const result = await noteWriter.observeNote(
+          { ...params, cwd: workspace.cwd },
+          defaultCwd,
+        );
         return {
           content: [
             {
@@ -228,10 +358,10 @@ export function createMemoryServer(
             "2-4 search keywords (e.g. 'token refresh race condition', 'vite port'). Required for mode='search'.",
           ),
         mode: z
-          .enum(["search", "inventory", "recent", "stats", "doctor"])
+          .enum(["search", "inventory", "recent", "stats", "doctor", "aliases"])
           .optional()
           .describe(
-            "What to return: 'search' (default) ranks notes for query; 'inventory' summarizes scopes, categories, and project hubs; 'recent' lists the newest notes; 'stats' summarizes counts; 'doctor' audits note health.",
+            "What to return: 'search' (default) ranks notes for query; 'inventory' summarizes scopes, categories, and project hubs; 'recent' lists the newest notes; 'stats' summarizes counts; 'doctor' audits note health with offending paths; 'aliases' lists project alias routes.",
           ),
         scope: z
           .enum(["all", "project", "global"])
@@ -319,18 +449,31 @@ export function createMemoryServer(
             singleNoteHubs: z.number().int(),
           })
           .optional(),
+        doctorDetails: z
+          .object({
+            duplicateTitles: z.array(duplicateTitleGroupSchema),
+            missingRuleAndFix: z.array(z.string()),
+            legacyFooters: z.array(z.string()),
+            mixedCaseTags: z.array(z.string()),
+            superseded: z.array(z.string()),
+            singleNoteHubs: z.array(z.string()),
+          })
+          .optional(),
+        totalAliases: z.number().int().optional(),
+        aliases: z.array(aliasEntrySchema).optional(),
       }),
     },
     async (params) => {
       try {
         const mode = params.mode ?? "search";
-        const activeCwd = params.cwd?.trim() || defaultCwd;
 
         if (mode === "inventory" || mode === "recent") {
+          const workspace = await resolveActiveCwd(params.cwd, params.project);
           const report = await indexManager.buildVaultReport(
             mode,
-            activeCwd,
+            workspace.cwd,
             params.limit ?? 10,
+            params.project,
           );
           if (!report.ok) {
             return {
@@ -364,26 +507,47 @@ export function createMemoryServer(
           };
         }
 
+        if (mode === "aliases") {
+          const aliasReport = await indexManager.buildAliasesReport();
+          if (!aliasReport.ok) {
+            return {
+              content: [{ type: "text", text: aliasReport.error }],
+              isError: true,
+            };
+          }
+          return {
+            content: [{ type: "text", text: aliasReport.text }],
+            structuredContent: {
+              ...aliasReport.structured,
+              truncated: aliasReport.truncated,
+            },
+          };
+        }
+
         const query = (params.query ?? "").trim();
         if (!query) {
           return {
             content: [
               {
                 type: "text",
-                text: "obsidian_recall mode='search' requires query. Use mode='inventory' to see what memory exists, mode='recent' for the newest notes, or mode='stats'|'doctor' for vault diagnostics.",
+                text: "obsidian_recall mode='search' requires query. Use mode='inventory' to see what memory exists, mode='recent' for the newest notes, mode='stats'|'doctor' for vault diagnostics, or mode='aliases' for project aliases.",
               },
             ],
             isError: true,
           };
         }
 
+        const workspace =
+          params.scope === "global"
+            ? { cwd: params.cwd?.trim() || defaultCwd }
+            : await resolveActiveCwd(params.cwd, params.project);
         const searchRes = await indexManager.runRecallSearch(
           {
             query,
             scope: params.scope,
             category: params.category,
             project: params.project,
-            cwd: activeCwd,
+            cwd: workspace.cwd,
             limit: params.limit,
             tags: params.tags,
             since: params.since,
@@ -499,9 +663,12 @@ export function createMemoryServer(
 
           let rawText = "";
           if (resolution.autoRouted) {
-            rawText += `Notice: Query '${query}' auto-routes to existing project '${resolution.resolved}'.\n\n`;
+            rawText += resolution.isNew
+              ? `Notice: Query '${query}' auto-routes to '${resolution.resolved}' (new project directory will be created if used).\n\n`
+              : `Notice: Query '${query}' auto-routes to existing project '${resolution.resolved}'.\n\n`;
           }
 
+          let effectiveMatched = matched;
           if (matched.length > 0) {
             rawText +=
               `Matching project directories in Obsidian Vault (${matched.length}):\n` +
@@ -511,6 +678,15 @@ export function createMemoryServer(
                     `- **${m.name}** (${m.count} note${m.count === 1 ? "" : "s"})${m.name === resolution.resolved ? " [Default auto-route match]" : ""}`,
                 )
                 .join("\n");
+          } else if (resolution.autoRouted && !resolution.isNew) {
+            const resolvedEntry = projects.find(
+              (p) => p.name === resolution.resolved,
+            );
+            effectiveMatched = resolvedEntry ? [resolvedEntry] : [];
+            const countLabel = resolvedEntry
+              ? `${resolvedEntry.count} note${resolvedEntry.count === 1 ? "" : "s"}`
+              : "0 notes";
+            rawText += `Resolved existing project hub in Obsidian Vault:\n- **${resolution.resolved}** (${countLabel}) [Default auto-route match]`;
           } else {
             rawText +=
               `No existing project matches '${query}'. If you proceed with this name, a NEW project directory will be created.\n\n` +
@@ -535,7 +711,7 @@ export function createMemoryServer(
             query,
             resolvedProject: resolution.resolved,
             autoRouted: resolution.autoRouted,
-            matched,
+            matched: effectiveMatched,
             totalProjects: projects.length,
             truncated: truncation.truncated,
           };

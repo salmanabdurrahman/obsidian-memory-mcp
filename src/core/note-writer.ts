@@ -13,8 +13,10 @@ import {
   cleanPillarText,
   cleanTagsInput,
   escapeRegExp,
+  extractCustomFrontmatterBlocks,
   formatLocalDate,
   parseCreatedDateFromNote,
+  parseStatusFromNote,
   parseTitleFromNote,
   slugify,
 } from "./markdown.js";
@@ -25,6 +27,7 @@ import {
 } from "./project-resolver.js";
 import type {
   IndexedNote,
+  NoteStatus,
   ObserveNoteInput,
   ObserveNoteResult,
 } from "./types.js";
@@ -128,6 +131,25 @@ export async function findSimilarNotesInDir(
 
   return similar.slice(0, 3);
 }
+
+const MANAGED_FRONTMATTER_KEYS: ReadonlySet<string> = new Set([
+  "type",
+  "title",
+  "tags",
+  "created",
+  "scope",
+  "category",
+  "project",
+  "observed_at",
+  "status",
+]);
+
+const VALID_NOTE_STATUSES: ReadonlySet<string> = new Set<NoteStatus>([
+  "active",
+  "superseded",
+  "deprecated",
+  "archived",
+]);
 
 /**
  * Locate the most recent existing note in `targetDir` matching `slug`, versioned `slug-<n>`,
@@ -419,6 +441,8 @@ export class NoteWriter {
       let isUpdate = false;
       let collisionPathUsed = false;
       let createdDate = today;
+      let existingStatus: NoteStatus | undefined;
+      let customFrontmatterBlocks: string[] = [];
 
       if (params.overwrite) {
         const existingPath = await findExistingNotePath(
@@ -433,16 +457,37 @@ export class NoteWriter {
           const cachedNote = latestIdx.notes.get(existingPath);
           if (cachedNote?.created) {
             createdDate = cachedNote.created;
-          } else {
-            try {
-              const existingRaw = await readFileAsync(existingPath, "utf8");
+          }
+          try {
+            const existingRaw = await readFileAsync(existingPath, "utf8");
+            if (!cachedNote?.created) {
               createdDate = parseCreatedDateFromNote(existingRaw) ?? today;
-            } catch {
+            }
+            const parsedStatus = parseStatusFromNote(existingRaw);
+            if (parsedStatus && VALID_NOTE_STATUSES.has(parsedStatus)) {
+              existingStatus = parsedStatus as NoteStatus;
+            }
+            customFrontmatterBlocks = extractCustomFrontmatterBlocks(
+              existingRaw,
+              MANAGED_FRONTMATTER_KEYS,
+            );
+          } catch {
+            if (!cachedNote?.created) {
               createdDate = today;
             }
           }
         }
       }
+
+      const effectiveStatus: NoteStatus | undefined =
+        params.status ?? existingStatus;
+      const customFmLines =
+        customFrontmatterBlocks.length > 0
+          ? `${customFrontmatterBlocks.join("\n")}\n`
+          : "";
+      const statusFmLine = effectiveStatus
+        ? `status: ${JSON.stringify(effectiveStatus)}\n`
+        : "";
 
       const content = `---
 type: memory-lesson
@@ -451,7 +496,7 @@ tags:
 ${tagYaml}
 created: ${createdDate}
 scope: ${JSON.stringify(scope)}
-${scope === "global" ? `category: ${JSON.stringify(category)}\n` : ""}${scope === "project" ? `project: ${JSON.stringify(projectName)}\n` : ""}observed_at: ${JSON.stringify(timestamp)}
+${scope === "global" ? `category: ${JSON.stringify(category)}\n` : ""}${scope === "project" ? `project: ${JSON.stringify(projectName)}\n` : ""}${statusFmLine}${customFmLines}observed_at: ${JSON.stringify(timestamp)}
 ---
 
 # ${cleanTitle}
@@ -566,6 +611,7 @@ ${scope === "global" ? `category: ${JSON.stringify(category)}\n` : ""}${scope ==
         isNewProject: projectResolution.isNew,
         notices,
         status: isUpdate ? "updated" : "saved",
+        ...(effectiveStatus ? { noteStatus: effectiveStatus } : {}),
       };
     });
   }

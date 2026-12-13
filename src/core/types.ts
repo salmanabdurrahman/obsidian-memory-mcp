@@ -7,8 +7,17 @@ export type RecallScope = "all" | "project" | "global";
 /** Canonical category subdirectories under `global/`. */
 export type GlobalCategory = "gotcha" | "preference" | "security";
 
+/** Supported lifecycle status values for a memory note. */
+export type NoteStatus = "active" | "superseded" | "deprecated" | "archived";
+
 /** Supported execution modes for `obsidian_recall`. */
-export type RecallMode = "search" | "inventory" | "recent" | "stats" | "doctor";
+export type RecallMode =
+  | "search"
+  | "inventory"
+  | "recent"
+  | "stats"
+  | "doctor"
+  | "aliases";
 
 /** Extracted 4-pillar fields from a memory note. */
 export interface NotePillars {
@@ -169,6 +178,25 @@ export interface VaultDiagnosticsStructured {
     superseded: number;
     singleNoteHubs: number;
   };
+  doctorDetails?: {
+    duplicateTitles: Array<{ title: string; files: string[] }>;
+    missingRuleAndFix: string[];
+    legacyFooters: string[];
+    mixedCaseTags: string[];
+    superseded: string[];
+    singleNoteHubs: string[];
+  };
+}
+
+/** Structured project alias table payload for `mode="aliases"`. */
+export interface VaultAliasesStructured {
+  mode: "aliases";
+  totalAliases: number;
+  aliases: Array<{
+    alias: string;
+    target: string;
+    source: "built-in" | "custom";
+  }>;
 }
 
 /** Input payload for saving or updating a 4-pillar memory note. */
@@ -184,6 +212,7 @@ export interface ObserveNoteInput {
   cwd?: string;
   tags?: string;
   overwrite?: boolean;
+  status?: NoteStatus;
 }
 
 /** Structured result produced after persisting a memory note. */
@@ -197,4 +226,5 @@ export interface ObserveNoteResult {
   isNewProject: boolean;
   notices: string[];
   status: "saved" | "updated";
+  noteStatus?: NoteStatus;
 }

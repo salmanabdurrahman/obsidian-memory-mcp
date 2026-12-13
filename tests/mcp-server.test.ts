@@ -1,11 +1,12 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { execFile } from "node:child_process";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { parseCliArgs } from "../src/index.js";
@@ -28,6 +29,15 @@ describe("mcp server & stdio entrypoint", () => {
       if (dir) await rm(dir, { recursive: true, force: true });
     }
   });
+
+  function firstText(res: Record<string, unknown>): string {
+    const content = res.content;
+    if (!Array.isArray(content)) return "";
+    const first = content[0] as { type?: unknown; text?: unknown } | undefined;
+    return first?.type === "text" && typeof first.text === "string"
+      ? first.text
+      : "";
+  }
 
   async function makeTempDir(prefix: string): Promise<string> {
     const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -158,7 +168,7 @@ describe("mcp server & stdio entrypoint", () => {
       };
       expect(fullStruct.matches[0]?.cause).toContain("unique index");
 
-      for (const mode of ["inventory", "recent", "stats", "doctor"] as const) {
+      for (const mode of ["inventory", "recent", "stats", "doctor", "aliases"] as const) {
         const modeRes = await client.callTool({
           name: "obsidian_recall",
           arguments: { mode, cwd: repoDir },
@@ -365,6 +375,161 @@ describe("mcp server & stdio entrypoint", () => {
       await client.close();
       await server.close();
       indexManager.dispose();
+    }
+  });
+
+  it("resolves workspace via MCP roots, guards unsafe defaultCwd, and handles non-substring aliases", async () => {
+    const vault = await makeTempDir("mcp-roots-vault-");
+    const repoA = await makeGitWorkspace("roots-alpha");
+    const repoB = await makeGitWorkspace("roots-beta");
+
+    let activeRoots = [{ uri: pathToFileURL(repoA).href, name: "alpha" }];
+    const { server, indexManager } = createMemoryServer({
+      vaultPath: vault,
+      defaultCwd: homedir(),
+    });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    const client = new Client(
+      { name: "roots-client", version: "1.0.0" },
+      { capabilities: { roots: { listChanged: true } } },
+    );
+    client.setRequestHandler(ListRootsRequestSchema, async () => ({
+      roots: activeRoots,
+    }));
+
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    try {
+      const obsA = await client.callTool({
+        name: "obsidian_observe",
+        arguments: {
+          title: "Root Resolved Note",
+          pattern: "Missing cwd param",
+          cause: "Client relies on MCP roots",
+          fix: "Fallback to listRoots",
+          prevention_rule: "Use MCP roots when cwd is omitted.",
+          status: "superseded",
+        },
+      });
+      expect(obsA.isError).toBeFalsy();
+      expect((obsA.structuredContent as { project: string }).project).toBe(
+        "roots-alpha",
+      );
+      expect(
+        (obsA.structuredContent as { noteStatus?: string }).noteStatus,
+      ).toBe("superseded");
+
+      activeRoots = [{ uri: pathToFileURL(repoB).href, name: "beta" }];
+      await client.notification({ method: "notifications/roots/list_changed" });
+
+      const obsB = await client.callTool({
+        name: "obsidian_observe",
+        arguments: {
+          title: "Updated Root Note",
+          pattern: "Roots changed",
+          cause: "Workspace switched",
+          fix: "Invalidate cached root on notification",
+          prevention_rule: "Refresh root cache on list_changed.",
+        },
+      });
+      expect(obsB.isError).toBeFalsy();
+      expect((obsB.structuredContent as { project: string }).project).toBe(
+        "roots-beta",
+      );
+
+      // Non-substring alias when target hub does not exist yet
+      const aliasNewRes = await client.callTool({
+        name: "obsidian_projects",
+        arguments: { query: "bv" },
+      });
+      const aliasNewText = firstText(aliasNewRes);
+      expect(aliasNewText).toContain("new project directory will be created");
+      expect(aliasNewText).not.toContain("auto-routes to existing project 'veda'");
+
+      // Non-substring alias when target hub exists
+      await client.callTool({
+        name: "obsidian_observe",
+        arguments: {
+          title: "Veda Hub Seed",
+          pattern: "P",
+          cause: "C",
+          fix: "F",
+          prevention_rule: "R",
+          project: "veda",
+        },
+      });
+      const aliasExistingRes = await client.callTool({
+        name: "obsidian_projects",
+        arguments: { query: "bv" },
+      });
+      const aliasExistingText = firstText(aliasExistingRes);
+      expect(aliasExistingText).toContain(
+        "auto-routes to existing project 'veda'",
+      );
+      expect(aliasExistingText).not.toContain(
+        "NEW project directory will be created",
+      );
+
+      // Inventory respects explicit project when cwd is omitted
+      const invWithProject = await client.callTool({
+        name: "obsidian_recall",
+        arguments: { mode: "inventory", project: "veda" },
+      });
+      expect(invWithProject.isError).toBeFalsy();
+      expect(
+        (invWithProject.structuredContent as { project: string }).project,
+      ).toBe("veda");
+    } finally {
+      await client.close();
+      await server.close();
+      indexManager.dispose();
+    }
+
+    // Unsafe defaultCwd without MCP roots refuses project writes but allows global writes
+    const noRoots = createMemoryServer({
+      vaultPath: vault,
+      defaultCwd: homedir(),
+    });
+    const [ct2, st2] = InMemoryTransport.createLinkedPair();
+    const noRootsClient = new Client({ name: "no-roots", version: "1.0.0" });
+    await Promise.all([
+      noRoots.server.connect(st2),
+      noRootsClient.connect(ct2),
+    ]);
+
+    try {
+      const unsafeProject = await noRootsClient.callTool({
+        name: "obsidian_observe",
+        arguments: {
+          title: "Unsafe Home Cwd",
+          pattern: "P",
+          cause: "C",
+          fix: "F",
+          prevention_rule: "R",
+        },
+      });
+      expect(unsafeProject.isError).toBe(true);
+
+      const safeGlobal = await noRootsClient.callTool({
+        name: "obsidian_observe",
+        arguments: {
+          title: "Safe Global Without Cwd",
+          pattern: "P",
+          cause: "C",
+          fix: "F",
+          prevention_rule: "R",
+          scope: "global",
+        },
+      });
+      expect(safeGlobal.isError).toBeFalsy();
+    } finally {
+      await noRootsClient.close();
+      await noRoots.server.close();
+      noRoots.indexManager.dispose();
     }
   });
 });

@@ -312,6 +312,47 @@ export function parseStatusFromNote(raw: string): string | null {
 }
 
 /**
+ * Extract top-level YAML frontmatter blocks whose keys are not in `managedKeys`,
+ * preserving indented multi-line list/object entries on note updates.
+ */
+export function extractCustomFrontmatterBlocks(
+  raw: string,
+  managedKeys: ReadonlySet<string>,
+): string[] {
+  const fm = extractFrontmatter(raw);
+  if (!fm) return [];
+
+  const blocks: string[] = [];
+  let currentBlock: string[] | null = null;
+  let keepCurrent = false;
+
+  for (const line of fm.split(/\r?\n/)) {
+    const topKeyMatch = line.match(/^([a-zA-Z0-9_-]+):(?:\s|$)/);
+    if (topKeyMatch && topKeyMatch[1]) {
+      if (currentBlock && keepCurrent) {
+        blocks.push(currentBlock.join("\n"));
+      }
+      const keyLower = topKeyMatch[1].toLowerCase();
+      keepCurrent = !managedKeys.has(keyLower);
+      currentBlock = [line];
+      continue;
+    }
+
+    if (currentBlock && keepCurrent && (line.trim() === "" || /^[ \t-]+/.test(line))) {
+      if (line.trim() !== "") {
+        currentBlock.push(line);
+      }
+    }
+  }
+
+  if (currentBlock && keepCurrent) {
+    blocks.push(currentBlock.join("\n"));
+  }
+
+  return blocks;
+}
+
+/**
  * Extract canonical 4-pillar sections (`Pattern`, `Cause`, `Fix`, `Prevention Rule`)
  * while ignoring `##` headings inside fenced code blocks.
  */

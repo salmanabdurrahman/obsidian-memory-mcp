@@ -11,6 +11,7 @@ import {
   DEFAULT_MAX_LINES,
   GLOBAL_SUBDIR,
   INDEX_CONCURRENCY,
+  KNOWN_PROJECT_ALIASES,
   MAX_NOTE_BYTES,
   VAULT_STATUS_CACHE_TTL_MS,
 } from "./config.js";
@@ -29,6 +30,7 @@ import type {
   RecallMatchItem,
   RecallParams,
   RecallSearchResult,
+  VaultAliasesStructured,
   VaultDiagnosticsStructured,
   VaultInventory,
   VaultReportStructured,
@@ -329,14 +331,22 @@ export class VaultIndexManager {
       return this.indexState;
     }
 
+    const startRefresh = (): Promise<VaultIndexState> => {
+      const refreshPromise = this.refreshVaultIndex().finally(() => {
+        if (this.pendingIndexRefresh === refreshPromise) {
+          this.pendingIndexRefresh = null;
+        }
+      });
+      this.pendingIndexRefresh = refreshPromise;
+      return refreshPromise;
+    };
+
     if (force) {
       if (this.pendingIndexRefresh) {
         await this.pendingIndexRefresh;
       }
       if (!this.pendingIndexRefresh) {
-        this.pendingIndexRefresh = this.refreshVaultIndex().finally(() => {
-          this.pendingIndexRefresh = null;
-        });
+        return startRefresh();
       }
       return this.pendingIndexRefresh;
     }
@@ -345,10 +355,7 @@ export class VaultIndexManager {
       return this.pendingIndexRefresh;
     }
 
-    this.pendingIndexRefresh = this.refreshVaultIndex().finally(() => {
-      this.pendingIndexRefresh = null;
-    });
-    return this.pendingIndexRefresh;
+    return startRefresh();
   }
 
   /** Incrementally update a single note inside the index right after a write. */
@@ -850,6 +857,7 @@ export class VaultIndexManager {
     mode: "inventory" | "recent",
     cwd: string = process.cwd(),
     limit = 10,
+    explicitProject?: string,
   ): Promise<
     | { ok: false; error: string }
     | {
@@ -865,13 +873,16 @@ export class VaultIndexManager {
         return readable;
       }
 
+      const trimmedProject = explicitProject?.trim();
       const [idx, aliases, detectedProject] = await Promise.all([
         this.ensureVaultIndex(false),
         this.projectResolver.loadProjectAliases(),
-        this.projectResolver.detectProject(cwd),
+        trimmedProject
+          ? Promise.resolve(trimmedProject)
+          : this.projectResolver.detectProject(cwd),
       ]);
       const currentProject = resolveProjectName(
-        detectedProject,
+        trimmedProject || detectedProject,
         Array.from(idx.projectDirs),
         aliases,
       ).resolved;
@@ -1013,7 +1024,11 @@ export class VaultIndexManager {
       let legacyFooters = 0;
       let mixedCaseTags = 0;
       let superseded = 0;
-      const titleBuckets = new Map<string, number>();
+      const missingRuleAndFixPaths: string[] = [];
+      const legacyFooterPaths: string[] = [];
+      const mixedCaseTagPaths: string[] = [];
+      const supersededPaths: string[] = [];
+      const titleBuckets = new Map<string, { title: string; files: string[] }>();
 
       for (const note of idx.notes.values()) {
         if (note.scopeDir === "global") {
@@ -1025,18 +1040,33 @@ export class VaultIndexManager {
         }
 
         if (mode === "doctor") {
-          if (!note.pillars.rule && !note.pillars.fix) missingRuleAndFix += 1;
-          if (note.hasLegacyFooter) legacyFooters += 1;
-          if (note.hasMixedCaseTag) mixedCaseTags += 1;
+          if (!note.pillars.rule && !note.pillars.fix) {
+            missingRuleAndFix += 1;
+            missingRuleAndFixPaths.push(note.relPath);
+          }
+          if (note.hasLegacyFooter) {
+            legacyFooters += 1;
+            legacyFooterPaths.push(note.relPath);
+          }
+          if (note.hasMixedCaseTag) {
+            mixedCaseTags += 1;
+            mixedCaseTagPaths.push(note.relPath);
+          }
           if (
             note.status === "superseded" ||
             note.status === "deprecated" ||
             note.status === "archived"
           ) {
             superseded += 1;
+            supersededPaths.push(note.relPath);
           }
           const tKey = note.titleLower.trim();
-          titleBuckets.set(tKey, (titleBuckets.get(tKey) ?? 0) + 1);
+          const bucket = titleBuckets.get(tKey);
+          if (bucket) {
+            bucket.files.push(note.relPath);
+          } else {
+            titleBuckets.set(tKey, { title: note.title, files: [note.relPath] });
+          }
         }
       }
 
@@ -1050,14 +1080,27 @@ export class VaultIndexManager {
           count: idx.projectCounts.get(name) ?? 0,
         }))
         .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-      const singleNoteHubs = projects.filter((p) => p.count === 1).length;
+      const singleNoteHubNames = projects
+        .filter((p) => p.count === 1)
+        .map((p) => p.name);
+      const singleNoteHubs = singleNoteHubNames.length;
       const topHubs = projects.slice(0, 15);
 
+      const DOCTOR_DETAIL_LIMIT = 20;
+      const duplicateTitleGroups: Array<{ title: string; files: string[] }> = [];
       let duplicateTitles = 0;
       if (mode === "doctor") {
-        for (const count of titleBuckets.values()) {
-          if (count > 1) duplicateTitles += 1;
+        for (const bucket of titleBuckets.values()) {
+          if (bucket.files.length > 1) {
+            duplicateTitles += 1;
+            duplicateTitleGroups.push({
+              title: bucket.title,
+              files: bucket.files.slice().sort(),
+            });
+          }
         }
+        duplicateTitleGroups.sort((a, b) => a.title.localeCompare(b.title));
+        duplicateTitleGroups.splice(DOCTOR_DETAIL_LIMIT);
       }
 
       const structured: VaultDiagnosticsStructured = {
@@ -1079,6 +1122,22 @@ export class VaultIndexManager {
                 superseded,
                 singleNoteHubs,
               },
+              doctorDetails: {
+                duplicateTitles: duplicateTitleGroups,
+                missingRuleAndFix: missingRuleAndFixPaths
+                  .sort()
+                  .slice(0, DOCTOR_DETAIL_LIMIT),
+                legacyFooters: legacyFooterPaths
+                  .sort()
+                  .slice(0, DOCTOR_DETAIL_LIMIT),
+                mixedCaseTags: mixedCaseTagPaths
+                  .sort()
+                  .slice(0, DOCTOR_DETAIL_LIMIT),
+                superseded: supersededPaths
+                  .sort()
+                  .slice(0, DOCTOR_DETAIL_LIMIT),
+                singleNoteHubs: singleNoteHubNames.slice(0, DOCTOR_DETAIL_LIMIT),
+              },
             }
           : {}),
       };
@@ -1094,7 +1153,49 @@ export class VaultIndexManager {
           .join(", ");
         rawText = `Obsidian Stats: ${idx.notes.size} notes | global=${globalCount}${catStr ? ` (${catStr})` : ""} | projects=${projectNotes} across ${projects.length} hubs (${singleNoteHubs} single-note) | Top: ${top5 || "(none)"}`;
       } else {
-        rawText = `Obsidian Doctor (${idx.notes.size} notes): dupTitles=${duplicateTitles}, missingRuleAndFix=${missingRuleAndFix}, legacyFooters=${legacyFooters}, mixedCaseTags=${mixedCaseTags}, superseded=${superseded}, singleNoteHubs=${singleNoteHubs}`;
+        const detailLines: string[] = [];
+        const formatSample = (label: string, items: string[], total: number): void => {
+          if (items.length === 0) return;
+          const suffix = total > items.length ? ` (+${total - items.length} more)` : "";
+          detailLines.push(`- ${label}: ${items.join(", ")}${suffix}`);
+        };
+        if (duplicateTitleGroups.length > 0) {
+          formatSample(
+            "Duplicate titles",
+            duplicateTitleGroups.map((g) => `"${g.title}" [${g.files.join(", ")}]`),
+            duplicateTitles,
+          );
+        }
+        formatSample(
+          "Missing rule & fix",
+          structured.doctorDetails?.missingRuleAndFix ?? [],
+          missingRuleAndFix,
+        );
+        formatSample(
+          "Legacy footers",
+          structured.doctorDetails?.legacyFooters ?? [],
+          legacyFooters,
+        );
+        formatSample(
+          "Mixed-case tags",
+          structured.doctorDetails?.mixedCaseTags ?? [],
+          mixedCaseTags,
+        );
+        formatSample(
+          "Superseded/deprecated",
+          structured.doctorDetails?.superseded ?? [],
+          superseded,
+        );
+        formatSample(
+          "Single-note hubs",
+          structured.doctorDetails?.singleNoteHubs ?? [],
+          singleNoteHubs,
+        );
+        const header = `Obsidian Doctor (${idx.notes.size} notes): dupTitles=${duplicateTitles}, missingRuleAndFix=${missingRuleAndFix}, legacyFooters=${legacyFooters}, mixedCaseTags=${mixedCaseTags}, superseded=${superseded}, singleNoteHubs=${singleNoteHubs}`;
+        rawText =
+          detailLines.length > 0
+            ? `${header}\n${detailLines.join("\n")}`
+            : header;
       }
 
       const truncation = truncateHead(rawText, {
@@ -1111,6 +1212,67 @@ export class VaultIndexManager {
       return {
         ok: false,
         error: `Failed to build vault diagnostics: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  /** Return built-in and `.aliases.json` project routing aliases for `mode="aliases"`. */
+  async buildAliasesReport(): Promise<
+    | { ok: false; error: string }
+    | {
+        ok: true;
+        text: string;
+        truncated: boolean;
+        structured: VaultAliasesStructured;
+      }
+  > {
+    try {
+      const readable = await this.assertVaultReadable();
+      if (!readable.ok) {
+        return readable;
+      }
+
+      const aliasesMap = await this.projectResolver.loadProjectAliases();
+      const aliases = Object.entries(aliasesMap)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([alias, target]) => ({
+          alias,
+          target,
+          source:
+            Object.hasOwn(KNOWN_PROJECT_ALIASES, alias) &&
+            KNOWN_PROJECT_ALIASES[alias] === target
+              ? ("built-in" as const)
+              : ("custom" as const),
+        }));
+
+      const rawText =
+        aliases.length === 0
+          ? "No project aliases configured."
+          : [
+              `Obsidian Project Aliases (${aliases.length}):`,
+              ...aliases.map(
+                (a) => `- ${a.alias} -> ${a.target} [${a.source}]`,
+              ),
+            ].join("\n");
+
+      const truncation = truncateHead(rawText, {
+        maxBytes: DEFAULT_MAX_BYTES,
+        maxLines: DEFAULT_MAX_LINES,
+      });
+      return {
+        ok: true,
+        text: truncation.content,
+        truncated: truncation.truncated,
+        structured: {
+          mode: "aliases",
+          totalAliases: aliases.length,
+          aliases,
+        },
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error: `Failed to load project aliases: ${error instanceof Error ? error.message : String(error)}`,
       };
     }
   }

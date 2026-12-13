@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   cleanPillarText,
   cleanTagsInput,
+  extractCustomFrontmatterBlocks,
   formatLocalDate,
   normalizeForSearch,
   parseCreatedDateFromNote,
@@ -252,5 +253,25 @@ Always preserve code block newlines.
       "Line one Line two Line three",
     );
     expect(normalizeForSearch("  Café — Auth/Token!  ")).toBe("cafe auth token");
+
+    const customNote = `---
+title: "Custom Props"
+aliases:
+  - auth-race
+  - token-lock
+author: platform-team
+tags: [auth]
+---
+
+# Custom Props
+`;
+    const customBlocks = extractCustomFrontmatterBlocks(
+      customNote,
+      new Set(["title", "tags"]),
+    );
+    expect(customBlocks).toEqual([
+      "aliases:\n  - auth-race\n  - token-lock",
+      "author: platform-team",
+    ]);
   });
 });

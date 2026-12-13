@@ -395,4 +395,69 @@ category: "gotcha"
 
     await writer.flush();
   });
+
+  it("writes lifecycle status and preserves existing status and custom frontmatter on overwrite", async () => {
+    const { vault, writer } = await setupWriter();
+    const dir = join(vault, "projects", "lifecycle-app");
+    await mkdir(dir, { recursive: true });
+    const existing = join(dir, "2026-11-01-old-cache-rule.md");
+    await writeFile(
+      existing,
+      `---
+type: memory-lesson
+title: "Old Cache Rule"
+aliases:
+  - cache-v1
+author: core-team
+tags:
+  - cache
+created: 2026-11-01
+status: superseded
+scope: "project"
+project: "lifecycle-app"
+---
+
+# Old Cache Rule
+
+## Pattern
+- **Symptom**: Old symptom
+
+## Fix
+- **Resolution**: Old fix
+`,
+      "utf8",
+    );
+
+    const preserved = await writer.observeNote({
+      title: "Old Cache Rule",
+      pattern: "Updated symptom",
+      cause: "Updated cause",
+      fix: "Updated fix",
+      prevention_rule: "Updated rule",
+      scope: "project",
+      project: "lifecycle-app",
+      overwrite: true,
+    });
+    expect(preserved.noteStatus).toBe("superseded");
+    const preservedRaw = await readFile(existing, "utf8");
+    expect(preservedRaw).toContain('status: "superseded"');
+    expect(preservedRaw).toContain("aliases:\n  - cache-v1");
+    expect(preservedRaw).toContain("author: core-team");
+
+    const reactivated = await writer.observeNote({
+      title: "Old Cache Rule",
+      pattern: "Reactivated symptom",
+      cause: "Reactivated cause",
+      fix: "Reactivated fix",
+      prevention_rule: "Reactivated rule",
+      scope: "project",
+      project: "lifecycle-app",
+      overwrite: true,
+      status: "active",
+    });
+    expect(reactivated.noteStatus).toBe("active");
+    const reactivatedRaw = await readFile(existing, "utf8");
+    expect(reactivatedRaw).toContain('status: "active"');
+    expect(reactivatedRaw).toContain("aliases:\n  - cache-v1");
+  });
 });

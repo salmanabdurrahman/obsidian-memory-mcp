@@ -394,5 +394,80 @@ export function parseBearer(h: string) {
         "export function parseBearer(h: string) {\n  return h.trim();\n}",
       );
     }
+
+    const detailedDoctor = await manager.buildVaultDiagnostics("doctor");
+    expect(detailedDoctor.ok).toBe(true);
+    if (detailedDoctor.ok) {
+      expect(detailedDoctor.structured.doctorDetails?.mixedCaseTags).toEqual([
+        "projects/beta-app/2026-10-01-legacy-token-note.md",
+      ]);
+      expect(detailedDoctor.structured.doctorDetails?.missingRuleAndFix).toEqual([
+        "projects/beta-app/2026-10-01-legacy-token-note.md",
+      ]);
+      expect(detailedDoctor.structured.doctorDetails?.singleNoteHubs).toEqual([
+        "alpha-app",
+        "beta-app",
+      ]);
+      expect(detailedDoctor.structured.doctorDetails?.legacyFooters).toEqual([
+        "projects/beta-app/2026-10-01-legacy-token-note.md",
+      ]);
+      expect(detailedDoctor.text).toContain("Mixed-case tags:");
+      expect(detailedDoctor.text).toContain("Legacy footers:");
+    }
+
+    const projectScopeSearch = await manager.runRecallSearch({
+      query: "token",
+      scope: "project",
+      project: "alpha-app",
+      since: "2026-12",
+      tags: "auth, redis",
+    });
+    expect(projectScopeSearch.ok).toBe(true);
+    if (projectScopeSearch.ok) {
+      expect(projectScopeSearch.totalMatches).toBe(1);
+      expect(projectScopeSearch.matches[0]?.title).toBe(
+        "Token Refresh Race Condition",
+      );
+    }
+
+    const invByProject = await manager.buildVaultReport(
+      "inventory",
+      vault,
+      5,
+      "beta-app",
+    );
+    expect(invByProject.ok).toBe(true);
+    if (invByProject.ok) {
+      expect(invByProject.structured.project).toBe("beta-app");
+      expect(invByProject.structured.inventory.currentProjectNotes).toBe(1);
+    }
+
+    await writeFile(
+      join(vault, ".aliases.json"),
+      JSON.stringify({ customhub: "alpha-app" }),
+      "utf8",
+    );
+    manager.projectResolver.clearCaches();
+    const aliasesRes = await manager.buildAliasesReport();
+    expect(aliasesRes.ok).toBe(true);
+    if (aliasesRes.ok) {
+      expect(aliasesRes.structured.mode).toBe("aliases");
+      expect(
+        aliasesRes.structured.aliases.some(
+          (a) =>
+            a.alias === "customhub" &&
+            a.target === "alpha-app" &&
+            a.source === "custom",
+        ),
+      ).toBe(true);
+      expect(
+        aliasesRes.structured.aliases.some(
+          (a) =>
+            a.alias === "bv" &&
+            a.target === "veda" &&
+            a.source === "built-in",
+        ),
+      ).toBe(true);
+    }
   });
 });
