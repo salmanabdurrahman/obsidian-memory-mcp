@@ -261,7 +261,7 @@ category: "gotcha"
     expect(basename(updated10.path)).toBe("2026-12-01-cache-bug-10.md");
 
     const jpA = await writer.observeNote({
-      title: "メモA",
+      title: "メモ一",
       pattern: "PA",
       cause: "CA",
       fix: "FA",
@@ -271,7 +271,7 @@ category: "gotcha"
       overwrite: true,
     });
     const jpB = await writer.observeNote({
-      title: "メモB",
+      title: "メモ二",
       pattern: "PB",
       cause: "CB",
       fix: "FB",
@@ -281,5 +281,118 @@ category: "gotcha"
       overwrite: true,
     });
     expect(jpA.path).not.toBe(jpB.path);
+    expect(jpA.isUpdate).toBe(false);
+    expect(jpB.isUpdate).toBe(false);
+    expect(basename(jpB.path)).toMatch(/-note-1\.md$/);
+  });
+
+  it("rejects empty or label-only 4-pillar fields and handles long-filename atomic overwrites", async () => {
+    const { vault, writer } = await setupWriter();
+
+    await expect(
+      writer.observeNote({
+        title: "Empty Pillar Check",
+        pattern: "   ",
+        cause: "Valid cause",
+        fix: "Valid fix",
+        prevention_rule: "Valid rule",
+        scope: "global",
+      }),
+    ).rejects.toThrow("pattern");
+
+    await expect(
+      writer.observeNote({
+        title: "Label Only Check",
+        pattern: "Valid symptom",
+        cause: "Root Cause:",
+        fix: "Resolution:   ",
+        prevention_rule: "Valid rule",
+        scope: "global",
+      }),
+    ).rejects.toThrow("cause, fix");
+
+    const dir = join(vault, "global", "gotchas");
+    await mkdir(dir, { recursive: true });
+    const longSlug = "a".repeat(210);
+    const longFile = join(dir, `2026-12-01-${longSlug}.md`);
+    await writeFile(
+      longFile,
+      `---\ntitle: "Long Name Target"\ncreated: 2026-12-01\n---\n`,
+      "utf8",
+    );
+
+    const updated = await writer.observeNote({
+      title: "Long Name Target",
+      pattern: "Long filename triggers temp path overflow",
+      cause: "Temp path embedded full base filename",
+      fix: "Use short random temp filename",
+      prevention_rule: "Keep atomic temp filenames short and bounded.",
+      scope: "global",
+      category: "gotcha",
+      overwrite: true,
+    });
+    expect(updated.isUpdate).toBe(true);
+    expect(updated.path).toBe(longFile);
+  });
+
+  it("detects cross-process project directories created during TTL cache window and avoids git detection for global notes", async () => {
+    const { vault, index, writer } = await setupWriter();
+    await index.ensureVaultIndex(true);
+
+    // Simulate another process creating a new project hub while index TTL is still warm
+    const externalHub = join(vault, "projects", "delta-service");
+    await mkdir(externalHub, { recursive: true });
+    await writeFile(
+      join(externalHub, "2026-12-10-init.md"),
+      `---\ntitle: "Init"\ncreated: 2026-12-10\n---\n## Fix\n- **Resolution**: Done\n`,
+      "utf8",
+    );
+
+    const routed = await writer.observeNote({
+      title: "Cross Process Routing",
+      pattern: "Warm TTL missed new hub",
+      cause: "Only cached index projectDirs were consulted",
+      fix: "Read live projects subdirectories before resolving",
+      prevention_rule: "Check live project dirs before creating a new hub.",
+      scope: "project",
+      project: "delta",
+    });
+    expect(routed.project).toBe("delta-service");
+    expect(routed.autoRouted).toBe(true);
+    expect(routed.isNewProject).toBe(false);
+
+    const globalSaved = await writer.observeNote({
+      title: "Global Without Git",
+      pattern: "Global write spawned git",
+      cause: "detectProject ran unconditionally",
+      fix: "Skip detectProject for global scope",
+      prevention_rule: "Skip repo detection when scope is global.",
+      scope: "global",
+      category: "gotcha",
+      cwd: "/nonexistent/cwd/path",
+    });
+    expect(globalSaved.project).toBe("global");
+    expect(globalSaved.scope).toBe("global");
+
+    const mixedCaseProj = await writer.observeNote({
+      title: "Mixed Case Project Tags",
+      pattern: "Uppercase project tag triggers doctor warning",
+      cause: "pushUniqueTag preserved original case",
+      fix: "Push lowercased tag into frontmatter",
+      prevention_rule: "Always normalize frontmatter tags to lowercase.",
+      scope: "project",
+      project: "MyApp",
+      tags: "TypeScript, Auth",
+    });
+    const mixedContent = await readFile(mixedCaseProj.path, "utf8");
+    expect(mixedContent).toContain('- "typescript"\n  - "auth"\n  - "project"\n  - "myapp"');
+    expect(mixedContent).toContain('project: "MyApp"');
+    const mixedDiag = await index.buildVaultDiagnostics("doctor");
+    expect(mixedDiag.ok).toBe(true);
+    if (mixedDiag.ok) {
+      expect(mixedDiag.structured.doctor?.mixedCaseTags).toBe(0);
+    }
+
+    await writer.flush();
   });
 });

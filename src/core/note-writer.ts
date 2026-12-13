@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   mkdir as mkdirAsync,
   readdir as readdirAsync,
@@ -17,7 +18,11 @@ import {
   parseTitleFromNote,
   slugify,
 } from "./markdown.js";
-import { resolveProjectName, searchProjects } from "./project-resolver.js";
+import {
+  resolveProjectName,
+  sanitizeProjectName,
+  searchProjects,
+} from "./project-resolver.js";
 import type {
   IndexedNote,
   ObserveNoteInput,
@@ -206,10 +211,9 @@ export async function writeFileAtomically(
   content: string,
 ): Promise<void> {
   const dir = dirname(filePath);
-  const base = basename(filePath, ".md");
   const tempPath = join(
     dir,
-    `.tmp-${base}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.md`,
+    `.tmp-${process.pid}-${randomUUID().slice(0, 8)}.md`,
   );
   try {
     await writeFileAsync(tempPath, content, { encoding: "utf8", flag: "wx" });
@@ -273,6 +277,29 @@ export class NoteWriter {
     const category = params.category ?? "gotcha";
     const activeCwd = params.cwd?.trim() || defaultCwd;
     const explicitProject = params.project?.trim();
+    const isProjectScope = scope === "project";
+
+    const cleanTitle =
+      params.title.replace(/[\r\n]+/g, " ").trim() || "Untitled Observation";
+    const cleanPattern = cleanPillarText(params.pattern, "Symptom|Pattern");
+    const cleanCause = cleanPillarText(params.cause, "Root Cause|Cause");
+    const cleanFix = cleanPillarText(params.fix, "Resolution|Fix");
+    const cleanRule = cleanPillarText(
+      params.prevention_rule,
+      "Rule|Prevention Rule",
+    );
+    if (!cleanPattern || !cleanCause || !cleanFix || !cleanRule) {
+      const missing = [
+        !cleanPattern ? "pattern" : null,
+        !cleanCause ? "cause" : null,
+        !cleanFix ? "fix" : null,
+        !cleanRule ? "prevention_rule" : null,
+      ].filter((field): field is string => field !== null);
+      throw new Error(
+        `Observation pillar(s) must not be empty: ${missing.join(", ")}`,
+      );
+    }
+
     const queueKey =
       scope === "project"
         ? "__project_scope__"
@@ -285,29 +312,51 @@ export class NoteWriter {
           );
 
     return this.withWriteQueue(queueKey, async () => {
-      const [latestIdx, aliases, detectedProject] = await Promise.all([
-        this.indexManager.ensureVaultIndex(false),
-        this.indexManager.projectResolver.loadProjectAliases(),
-        explicitProject
-          ? Promise.resolve(explicitProject)
-          : this.indexManager.projectResolver.detectProject(activeCwd),
-      ]);
+      const [latestIdx, diskProjectDirs, aliases, detectedProject] =
+        await Promise.all([
+          this.indexManager.ensureVaultIndex(false),
+          isProjectScope
+            ? this.indexManager.readProjectDirsFromDisk()
+            : Promise.resolve(new Set<string>()),
+          isProjectScope
+            ? this.indexManager.projectResolver.loadProjectAliases()
+            : Promise.resolve<Record<string, string>>({}),
+          isProjectScope
+            ? explicitProject
+              ? Promise.resolve(explicitProject)
+              : this.indexManager.projectResolver.detectProject(activeCwd)
+            : Promise.resolve("global"),
+        ]);
+
+      const knownProjectDirs = new Set<string>(latestIdx.projectDirs);
+      for (const dir of diskProjectDirs) {
+        knownProjectDirs.add(dir);
+      }
 
       const rawProject = explicitProject || detectedProject;
-      const projectResolution = resolveProjectName(
-        rawProject,
-        Array.from(latestIdx.projectDirs),
-        aliases,
-      );
+      const projectResolution = isProjectScope
+        ? resolveProjectName(
+            rawProject,
+            Array.from(knownProjectDirs),
+            aliases,
+          )
+        : {
+            resolved: explicitProject
+              ? sanitizeProjectName(explicitProject)
+              : "global",
+            autoRouted: false,
+            isNew: false,
+            original: rawProject,
+          };
       const projectName = projectResolution.resolved;
 
       const scopeRoot = resolve(
         this.indexManager.vaultPath,
-        scope === "project" ? "projects" : "global",
+        isProjectScope ? "projects" : "global",
       );
       const targetDir = resolve(
         scopeRoot,
-        scope === "project"
+        isProjectScope
           ? projectName
           : (GLOBAL_SUBDIR[category] ?? "gotchas"),
       );
@@ -322,27 +371,19 @@ export class NoteWriter {
         );
       }
 
-      const previousProjects = Array.from(latestIdx.projectDirs)
-        .map((name) => ({
-          name,
-          count: latestIdx.projectCounts.get(name) ?? 0,
-        }))
-        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+      const previousProjects = isProjectScope
+        ? Array.from(knownProjectDirs)
+            .map((name) => ({
+              name,
+              count: latestIdx.projectCounts.get(name) ?? 0,
+            }))
+            .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+        : [];
 
       const now = new Date();
       const today = formatLocalDate(now);
       const timestamp = now.toISOString();
-      const cleanTitle =
-        params.title.replace(/[\r\n]+/g, " ").trim() || "Untitled Observation";
       const slug = slugify(cleanTitle);
-
-      const cleanPattern = cleanPillarText(params.pattern, "Symptom|Pattern");
-      const cleanCause = cleanPillarText(params.cause, "Root Cause|Cause");
-      const cleanFix = cleanPillarText(params.fix, "Resolution|Fix");
-      const cleanRule = cleanPillarText(
-        params.prevention_rule,
-        "Rule|Prevention Rule",
-      );
 
       await mkdirAsync(targetDir, { recursive: true });
 
@@ -353,7 +394,7 @@ export class NoteWriter {
         const lowerTag = tag.toLowerCase();
         if (!seenTagsLower.has(lowerTag)) {
           seenTagsLower.add(lowerTag);
-          tagsList.push(tag);
+          tagsList.push(lowerTag);
         }
       };
       for (const t of rawTags) {
@@ -428,7 +469,7 @@ ${scope === "global" ? `category: ${JSON.stringify(category)}\n` : ""}${scope ==
 - **Rule**: ${cleanRule}
 `;
 
-      if (params.overwrite) {
+      if (isUpdate) {
         await writeFileAtomically(filePath, content);
         saved = true;
       } else {

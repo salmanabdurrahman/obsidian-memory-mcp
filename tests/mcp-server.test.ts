@@ -187,6 +187,30 @@ describe("mcp server & stdio entrypoint", () => {
       });
       expect(invalidSince.isError).toBe(true);
 
+      const emptyPillar = await client.callTool({
+        name: "obsidian_observe",
+        arguments: {
+          title: "   ",
+          pattern: "P",
+          cause: "C",
+          fix: "F",
+          prevention_rule: "R",
+        },
+      });
+      expect(emptyPillar.isError).toBe(true);
+
+      const labelOnlyPillar = await client.callTool({
+        name: "obsidian_observe",
+        arguments: {
+          title: "Label Only",
+          pattern: "Symptom:",
+          cause: "C",
+          fix: "F",
+          prevention_rule: "R",
+        },
+      });
+      expect(labelOnlyPillar.isError).toBe(true);
+
       const zeroMatch = await client.callTool({
         name: "obsidian_recall",
         arguments: { query: "nonexistent-topic-xyz", cwd: "   " },

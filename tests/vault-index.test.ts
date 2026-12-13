@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { VaultIndexManager } from "../src/core/vault-index.js";
 
 describe("vault-index", () => {
@@ -304,5 +304,19 @@ created: 2026-12-07
     await manager.upsertNoteInIndex(oversizedPath, hugeRaw);
     const idx = await manager.ensureVaultIndex(false);
     expect(idx.notes.has(oversizedPath)).toBe(false);
+  });
+
+  it("skips project git detection when recall scope is global", async () => {
+    const vault = await createTestVault();
+    const manager = new VaultIndexManager(vault);
+    const detectSpy = vi.spyOn(manager.projectResolver, "detectProject");
+
+    const res = await manager.runRecallSearch({
+      query: "docker",
+      scope: "global",
+      cwd: vault,
+    });
+    expect(res.ok).toBe(true);
+    expect(detectSpy).not.toHaveBeenCalled();
   });
 });

@@ -197,26 +197,32 @@ export class VaultIndexManager {
     }
   }
 
+  /** Read existing non-hidden project hub directories directly from `<vaultPath>/projects`. */
+  async readProjectDirsFromDisk(): Promise<Set<string>> {
+    const dirs = new Set<string>();
+    const projectsRoot = join(this.vaultPath, "projects");
+    try {
+      const projEntries = await readdirAsync(projectsRoot, {
+        withFileTypes: true,
+      });
+      for (const entry of projEntries) {
+        if (entry.isDirectory() && !entry.name.startsWith(".")) {
+          dirs.add(entry.name);
+        }
+      }
+    } catch {
+      // projects/ directory may not exist yet
+    }
+    return dirs;
+  }
+
   private async refreshVaultIndex(): Promise<VaultIndexState> {
     const startGen = this.generation;
     const markdownFiles: string[] = [];
-    const nextProjectDirs = new Set<string>();
     this.inFlightUpserts.clear();
 
     try {
-      const projectsRoot = join(this.vaultPath, "projects");
-      try {
-        const projEntries = await readdirAsync(projectsRoot, {
-          withFileTypes: true,
-        });
-        for (const entry of projEntries) {
-          if (entry.isDirectory() && !entry.name.startsWith(".")) {
-            nextProjectDirs.add(entry.name);
-          }
-        }
-      } catch {
-        // projects/ directory may not exist yet
-      }
+      const nextProjectDirs = await this.readProjectDirsFromDisk();
 
       await this.walkVaultAsync(this.vaultPath, markdownFiles);
       if (this.generation !== startGen) return this.indexState;
@@ -487,22 +493,29 @@ export class VaultIndexManager {
       return readable;
     }
 
+    const searchScope = params.scope ?? "all";
     const activeCwd = params.cwd?.trim() || defaultCwd;
     const explicitProject = params.project?.trim();
+    const isGlobalScope = searchScope === "global";
     const [idx, aliases, detectedProject] = await Promise.all([
       this.ensureVaultIndex(false),
-      this.projectResolver.loadProjectAliases(),
-      explicitProject
-        ? Promise.resolve(explicitProject)
-        : this.projectResolver.detectProject(activeCwd),
+      isGlobalScope
+        ? Promise.resolve<Record<string, string>>({})
+        : this.projectResolver.loadProjectAliases(),
+      isGlobalScope
+        ? Promise.resolve("global")
+        : explicitProject
+          ? Promise.resolve(explicitProject)
+          : this.projectResolver.detectProject(activeCwd),
     ]);
     const rawProject = explicitProject || detectedProject;
-    const currentProject = resolveProjectName(
-      rawProject,
-      Array.from(idx.projectDirs),
-      aliases,
-    ).resolved;
-    const searchScope = params.scope ?? "all";
+    const currentProject = isGlobalScope
+      ? rawProject
+      : resolveProjectName(
+          rawProject,
+          Array.from(idx.projectDirs),
+          aliases,
+        ).resolved;
     const maxResults = Math.max(1, Math.min(params.limit ?? 5, 20));
     const includeFull = params.include_full ?? false;
     const requiredTags = cleanTagsInput(params.tags);

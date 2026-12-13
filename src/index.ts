@@ -120,13 +120,21 @@ export async function runStdioServer(argv: string[] = process.argv.slice(2)): Pr
   const shutdown = async (shouldExit = true): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         noteWriter.flush(),
-        new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 2_000)),
+        new Promise<void>((resolveDelay) => {
+          flushTimer = setTimeout(resolveDelay, 2_000);
+          flushTimer.unref();
+        }),
       ]);
     } catch {
       // Ignore flush errors during teardown
+    } finally {
+      if (flushTimer !== undefined) {
+        clearTimeout(flushTimer);
+      }
     }
     indexManager.dispose();
     try {

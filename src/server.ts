@@ -101,22 +101,32 @@ export function createMemoryServer(
       inputSchema: z.object({
         title: z
           .string()
+          .trim()
+          .min(1, "title must not be empty")
           .describe("Concise title for the memory note in English (3-7 words)"),
         pattern: z
           .string()
+          .trim()
+          .min(1, "pattern must not be empty")
           .describe(
             "Symptom, erroneous behavior, or flawed assumption observed",
           ),
         cause: z
           .string()
+          .trim()
+          .min(1, "cause must not be empty")
           .describe("Technical root cause explaining why it occurred"),
         fix: z
           .string()
+          .trim()
+          .min(1, "fix must not be empty")
           .describe(
             "Concrete resolution (code snippet, config setting, or command)",
           ),
         prevention_rule: z
           .string()
+          .trim()
+          .min(1, "prevention_rule must not be empty")
           .describe(
             "Single imperative rule to prevent recurrence in future sessions",
           ),
